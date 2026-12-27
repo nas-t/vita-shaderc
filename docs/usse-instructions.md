@@ -1,0 +1,78 @@
+# USSE instructions
+
+What the encoder (`src/usse/encoder.cpp`) relies on. "Measured" means: tested on a console with our own programs.
+
+## Registers
+
+`r` temporaries, `pa` primary attributes (inputs, later free), `sa` secondary attributes (uniforms, constants,
+sampler data), `o` vertex outputs, `i0`-`i2` internal registers with 128 bits, `p0`-`p3` predicates.
+All others have 32 bits. Most float instructions work on pairs that start at an even register.
+
+## Instructions
+
+| Opcode | Meaning |
+|---|---|
+| Mad, Mul, Add, Frc, Min, Max, Dsx, Dsy | one or two lanes; `Frc` is a - floor(b) |
+| Cmov | (a test 0) ? b : c |
+| Rcp, Rsq, Log, Exp | one lane |
+| And, Or, Xor, Shl, Shr, Asr | one register, 16-bit immediate |
+| Imad, Imad16 | integer multiply and add |
+| Pack, Unpack, PackHalf | conversions between float and parts of a word |
+| Dot, LoadInternal | four lanes with an internal register |
+| Sample, Fetch, Wait | texture, uniform memory, waiting for both |
+| Test, TestBits, TestLess, TestFace | set a predicate |
+| Branch, Kill, Depth, Phase..., Emit | control |
+
+## Measured facts
+
+- **Cmov:** `< 0` looks at the sign bit only, so -0 counts as negative.
+- **Test:** two tests, on zero and on the sign. Bit 39 set: both must pass. Clear: one is enough. `<= 0` and `>= 0`
+  need it clear, all others set.
+- **Imad:** one step multiplies with 16 bits of the second factor. A full product takes two steps, the first
+  one into an internal register.
+- **Pack:** only the selected halves of the destination change. The others keep their old value.
+- **Kill, Depth:** the register with the constant 0xe000 must have an even number. The depth operand of `depthf`
+  counts single registers.
+- **Iterators:** an input with two or more words starts at an even register. If the layout asks for an odd one,
+  the hardware overwrites the word in front of it.
+- **Texture results:** bits 46 and 47 of a texture instruction choose the format: 3 = four 32-bit, 2 = four 16-bit numbers
+  in two registers.
+- **Four lanes:** only an internal register takes more than two 32-bit results. In the usual form of Mad the third and
+  fourth word of an operand read as 0 unless it is an internal register; the same holds for the second operand of
+  Mul, Add, Frc, Min and Max, but not for their first. The other form of Mad takes four words of any register in the
+  middle operand, the two others must be internal.
+  With 16-bit numbers a pair of registers holds all four, so Mad, Mul and Add take and write any register.
+- **Numbers as lanes:** the first operand of Mul, Add, Frc, Min and Max can take 0, 1, 2 or 0.5 in place of each word
+  (4 to 7 in its field).
+- **Time:** nearly every instruction takes one step, also with four lanes, and also Rcp, Rsq, Log and Exp. Instructions
+  with two or three operands from outside of the internal registers can take up to half a step more, mostly if one of
+  them is a secondary attribute. `nop` costs next to nothing. A texel with 32-bit numbers costs more than one with
+  16-bit numbers: nine for each pixel took 48 ms and 37 ms in the same program. Another number
+  of temporaries changed the time of one program by up to a tenth, without a clear rule.
+- **Quads:** an implicit texture read in a branch that not all four pixels take hangs the GPU.
+- **Helper pixels** outside of the triangle skip instructions with `skipinv`, but always run branches. So everything
+  that decides about a branch must run without `skipinv`. Otherwise they use a condition that an earlier program left
+  behind, and may never leave a loop.
+- **Phase:** the first of two phases needs bit 45 if its pixels take different ways. Without it the GPU hangs now
+  and then.
+- **Branches, discard and a dependent texture:** a program of two phases that reads a texture with automatic level
+  behind a branch stopped the GPU on a full screen, sometimes even if all pixels took the same way. The same happened
+  with a program of Sony's compiler, only when the pixels took different ways. The reason is unknown. Without
+  branches the same shader runs, therefore short ones become instructions under a condition. For longer ones the
+  compiler prints a warning. Small pictures do not show the fault.
+- **Conditions:** `mad.f32` knows p0 and p1, but not "not p0": with 3 in its field it always runs. The other vector
+  instructions (`mul`, `add`, `frc`, `min`, `max`, `dp`) count 4 = not p0, all the rest 5 = not p0.
+- **Program flag 0x2** marks programs whose instances take different ways. An implicit texture read in a loop of a
+  program with this flag hangs the GPU, too.
+
+## Gather and gradients
+
+Field names and bit positions were compared with the tables of the emulator Vita3K (GPL-2.0; only facts were used, no
+code): all instructions of the test shaders match its patterns. Measured on the console:
+
+- Bits 40 and 41 of a texture instruction: 3 = gradients. The third source then holds four words: x and y of the
+  first gradient, x and y of the second one.
+- Bits 37 and 38: 1 = gather. With 32-bit results it writes 16 registers, the texels (0, 0), (1, 0), (0, 1), (1, 1) one
+  behind the other, each with all components. Vita3K assumes the order of GLSL here: (0, 1), (1, 1), (1, 0), (0, 0).
+- Gather with a point filter writes only the nearest texel, the other 12 registers keep their old values.
+- A program that reads a texture unit without a texture stops the GPU.

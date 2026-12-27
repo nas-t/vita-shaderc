@@ -1,0 +1,18 @@
+// GLSL to validated SPIR-V 1.0 (glslang) and the passes of SPIRV-Tools.
+#pragma once
+
+#include "vita_shaderc/compiler.hpp"
+
+namespace vsc::spirv {
+
+// Follows the conventions of Vulkan 1.0. Messages of glslang go to `messages`.
+std::vector<uint32_t> compile(const std::string& source, const Options&, std::vector<std::string>& messages);
+
+void validate(const std::vector<uint32_t>&);
+
+// Brings a module into the form that the backend translates: one function,
+// local variables as SSA values, constants folded. `unroll` also removes loops
+// whose length is known.
+std::vector<uint32_t> prepare(const std::vector<uint32_t>&, bool optimize, bool unroll);
+
+} // namespace vsc::spirv

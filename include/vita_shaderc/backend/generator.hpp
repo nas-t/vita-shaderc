@@ -1,0 +1,133 @@
+// The state of one translation. translator.cpp places inputs, outputs and
+// uniforms, operations.cpp and functions.cpp translate instructions, and
+// control_flow.cpp branches, phi instructions and discard.
+#pragma once
+
+#include <set>
+
+#include "vita_shaderc/backend/instruction_selection.hpp"
+#include "vita_shaderc/backend/value_mapping.hpp"
+#include "vita_shaderc/gxm/metadata.hpp"
+#include "vita_shaderc/spirv/analyzer.hpp"
+#include "vita_shaderc/spirv/value_usage.hpp"
+
+namespace vsc::backend {
+
+// Choices that are made again if the registers do not suffice
+struct Layout {
+    int uniform_words = 100;   // of the default buffer in secondary attributes
+    int data_words = 0;        // constants, addresses and samplers
+    bool hoist = true;         // work on uniforms goes to the secondary program
+    bool hoist_loads = true;
+    int early_textures = 40;   // words of textures that the hardware reads in advance
+};
+
+class Generator {
+public:
+    Generator(const spirv::Module&, const Options&, const Layout&);
+    void run();
+    gxm::Metadata out;
+    int data_words() const { return e.data.used; }
+
+private:
+    enum class Kind : uint8_t { Float, Int, Bool };
+
+    const spirv::Module& m;
+    const Options& options;
+    Layout layout;
+    const spirv::Function& f;
+    ValueMap map;
+    Usage use;
+    Emitter e;
+    std::vector<usse::Instruction> body, constant_body;
+    std::map<std::pair<Id, int>, Reg> places;
+    std::set<const Instruction*> constant_code;  // goes to the secondary program
+    std::map<std::pair<Id, int>, Reg> reciprocals; // of words that are the same for all
+    void find_reciprocals();
+    std::vector<spirv::Loop> loops;
+    std::vector<char> divergent;                 // blocks that not all pixels of a quad run
+    void warn(const std::string&);
+    bool fragment = false;
+    int position = 0, block = 0;
+
+    // ---- translator.cpp ----
+    struct Final { size_t output; int component; Word value; };
+    std::vector<Final> finals;
+    std::map<std::pair<Id, int>, Reg> in_place;  // words of outputs that are written directly
+    std::map<std::pair<Id, int>, Reg> wanted;    // results that belong into an output
+    std::vector<std::pair<int, Id>> variables;   // that change, and where they start
+    Vec color;                                   // while the last phase is not reached
+    bool color_in_place = false;                 // the texture unit writes the output
+    Reg depth;
+    int end_label = 0;
+    bool end_used = false;
+    std::vector<int> labels;
+    void place_uniforms();
+    void plan_outputs();
+    void find_early_textures();
+    void find_color_in_place();
+    void find_constant_code();
+    void place_inputs();
+    void allocate_variables();
+    Regs allocate(const Instruction&, const std::vector<int>& lanes);
+    void write_outputs();
+    void finish();
+    struct EarlyTexture { int unit; int coordinates; bool cube; std::vector<const Instruction*> users; };
+    std::vector<EarlyTexture> early_textures;
+    int input_of(const Words&, int dims) const;
+
+    // ---- control_flow.cpp ----
+    std::set<int> skipped;                       // blocks that only discard
+    std::vector<std::pair<Reg, Src>> moves(int from, int to);
+    void allocate_phis();
+    void edge(int to, bool last);
+    void jump(int to);
+    void terminator(const Instruction&);
+    void discard();
+    int following() const;
+    bool in_loop(int b) const;
+
+    // ---- operations.cpp ----
+    Kind kind(Id type) const;
+    Kind kind_of(Id value) const { return kind(m.value_type.at(value)); }
+    Src source(const Word&, Kind);
+    Src source(Id value, int word) { return source(map.of(value).at(size_t(word)), kind_of(value)); }
+    Vec sources(Id value, const std::vector<int>& lanes);  // scalars count for every lane
+    Vec sources(Id value);
+    Condition condition(const Word&);
+    Condition compare(const Instruction&, int lane);
+    std::vector<int> needed_lanes(const Instruction&) const;
+    void operation(const Instruction&);
+    void arithmetic(const Instruction&, const std::vector<int>&, const Regs&);
+    int last_texture = -1; // the primary attributes end with these four words of a texel
+    bool known(Reg, float&) const;
+    void merge_constants(std::vector<usse::Instruction>&);
+    int scaled_sum(const Instruction&);
+    void sample(const Instruction&, const Regs&);
+    void gather(const Instruction&, const std::vector<int>& lanes, const Regs&);
+    void load(const Instruction&, const std::vector<int>&, const Regs&);
+    void fetch(const Pointer&, const std::vector<int>&, const Regs&);
+    void store(const Instruction&);
+    std::vector<int> positions(const Pointer&, Src& index); // all places the pointer may have
+    Src integer_divide(const Src& a, const Src& b, Src* rest);
+    void integer_divide(const Instruction&, const std::vector<int>&, const Regs&);
+    int unit_of(Id image);
+
+    // ---- functions.cpp ----
+    void function(const Instruction&, const std::vector<int>&, const Regs&);
+    void small_function(const Instruction&, const std::vector<int>&, const Regs&);
+    void inverse(const Vec&, int n, const std::vector<int>&, const Regs&);
+    Src determinant(const Vec&, int n);
+    Vec polynomial(const Vec& x, std::initializer_list<float> highest_first);
+    Vec cos_turns(const Vec&, const Regs* d = nullptr);
+    Vec sine(const Vec&, const Regs* d = nullptr);
+    Vec cosine(const Vec&, const Regs* d = nullptr);
+    Vec atan_unit(const Vec&);
+    Vec acos_abs(const Vec&);
+    Vec truncate(const Vec&, const Regs* d = nullptr);
+    Vec log2(const Vec& x, const Regs* d = nullptr) { return e.scalar(Opcode::Log, x, d); }
+    Vec exp2(const Vec& x, const Regs* d = nullptr) { return e.scalar(Opcode::Exp, x, d); }
+    Vec rcp(const Vec& x, const Regs* d = nullptr) { return e.scalar(Opcode::Rcp, x, d); }
+};
+
+} // namespace vsc::backend

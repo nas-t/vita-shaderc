@@ -1,0 +1,7 @@
+/build*/
+*.gxp
+*.spv
+*.vpk
+*.self
+*.velf
+__pycache__/

@@ -1,0 +1,91 @@
+# vita-shaderc
+
+A native shader compiler for the PlayStation Vita. It translates GLSL 450 (or SPIR-V 1.0) into GXP
+files that `sceGxm` loads directly. It runs on the PC and needs neither the console nor any part of
+the official SDK.
+
+    GLSL 450 -> glslang -> SPIR-V 1.0 -> validation -> analysis -> USSE instructions
+             -> registers -> scheduling -> encoder -> GXP
+
+SPIR-V is the only intermediate form.
+
+## Build
+
+CMake 3.24, Ninja and a C++20 compiler are needed. CMake fetches glslang, SPIRV-Tools and
+SPIRV-Headers in fixed versions.
+
+    cmake -B build -G Ninja
+    cmake --build build
+    ctest --test-dir build
+
+Options: `-DVSC_TESTS=OFF`, `-DVSC_SANITIZE=ON`, `-DVSC_STATIC=ON`.
+
+## Use
+
+    vita-shaderc shader.vert -o shader_v.gxp
+    vita-shaderc shader.frag -o shader_f.gxp
+    vita-shaderc --check shader_v.gxp shader_f.gxp
+
+`vita-shaderc --help` lists all options. The library has the same functions, see
+`include/vita_shaderc/compiler.hpp`.
+
+How GLSL maps to GXM:
+
+| GLSL | GXM |
+|---|---|
+| `layout(location = n) in` of a vertex shader | attribute with the name of the variable |
+| `layout(location = n) out` / `in` between the stages | TEXCOORDn, n up to 9 |
+| `layout(push_constant) uniform` | default uniform buffer |
+| `layout(binding = b) uniform` block | uniform buffer b, 0 to 13 |
+| `layout(binding = b) uniform sampler2D` / `samplerCube` | texture unit b |
+| `layout(location = 0) out vec4` of a fragment shader | colour, four 16-bit floats |
+
+Everything that the compiler cannot translate is an error with a message. A construct that is translated
+with a different meaning gives a warning (see `docs/spirv-support.md`).
+
+## Documentation
+
+- [architecture](docs/architecture.md)
+- [supported SPIR-V](docs/spirv-support.md)
+- [USSE instructions](docs/usse-instructions.md)
+- [GXP format](docs/gxp-format.md)
+
+## Tests
+
+`tests/` holds unit tests and about 400 shaders. Each shader is executed twice: its SPIR-V by an
+interpreter, its GXP by a software model of the USSE. The results must agree.
+
+`hardware-tests/` runs the same shaders on a real console and compares the pixels:
+
+    build/tests/vsc-hardware jobs jobs.bin
+    VITA_HOST=... python hardware-tests/run.py jobs.bin results.bin
+    build/tests/vsc-hardware check results.bin
+
+`build/tests/vsc-hardware show results.bin` prints one pixel of each job. The environment variable
+`VSC_PROBES` names a file with other fragment shaders, one body in each line, for experiments. The test
+app needs VitaSDK (`hardware-tests/vita-gxm-test/build.sh`) and vitacompanion on the console. A wrong
+program can hang the GPU; the console then has to be restarted by hand. `run.py` stops
+at the first sign of that and refuses further runs until `run.py --unlock`. Therefore `jobs` first runs every pixel in the software model and refuses
+programs that fail there.
+
+## State
+
+All test shaders give the right pixels on a real console (firmware 3.60), among them textures, branches, loops and
+discard. Not supported yet: shaders that read the colour already in the picture. Long branches together with `discard`
+and a texture behind them can hang the GPU; the compiler warns about them.
+
+## Third-party software
+
+glslang (BSD and others), SPIRV-Tools (Apache 2.0), SPIRV-Headers (MIT).
+vita-shaderc itself is under the MIT licence, see `LICENSE`.
+
+## GPU time
+
+`hardware-tests/bench/bench.py pack JOBS LIST` writes a job file that compares
+the GPU time of finished programs, for example of two compilers. It runs like
+the tests (`hardware-tests/run.py JOBS RESULTS`), and `bench.py show LIST RESULTS`
+prints the times and whether the pictures are the same. The head of the script
+describes the list.
+
+With VitaDbg (branch gpu-debugging, firmware 3.60) a program that hangs the GPU ends only the app: set `VITADBG` to its
+folder and `VITASDK` to an SDK with GDB before `run.py`.
