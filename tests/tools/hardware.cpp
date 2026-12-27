@@ -45,8 +45,9 @@ const char* const clear_fragment = "#version 450\nlayout(location = 0) out vec4 
 
 struct Job { const Shader* shader; uint32_t seed; Result original, vertex, fragment; };
 
-Result compile(const std::string& source, Stage s, const std::string& name) {
+Result compile(const std::string& source, Stage s, const std::string& name, bool relaxed = false) {
     Options o;
+    o.relaxed = relaxed;
     o.stage = s;
     o.name = name;
     Result r = compile_glsl(source, o);
@@ -154,7 +155,7 @@ int main(int argc, char** argv) {
         // Points and clipping need other geometry.
         for (const char* t : {"gl_PointCoord", "gl_PointSize"}) wanted &= s.source.find(t) == std::string::npos;
         if (!wanted) continue;
-        const Result original = compile(s.source, s.stage, name);
+        const Result original = compile(s.source, s.stage, name, s.relaxed);
         Result v, f;
         if (s.stage == Stage::Fragment) { static const Result pass = compile(pass_vertex, Stage::Vertex, "pass"); v = pass; f = original; }
         else {
@@ -163,7 +164,7 @@ int main(int argc, char** argv) {
             t.replace(t.find("void main"), 9, "void test_main");
             t.insert(t.find("void test_main"), "layout(location = 5) in vec2 corner;\nlayout(location = 5) out vec4 test_position;\n");
             t += "void main() { test_main(); test_position = gl_Position; gl_Position = vec4(corner, 0.25, 1.0); }\n";
-            v = compile(t, Stage::Vertex, name);
+            v = compile(t, Stage::Vertex, name, s.relaxed);
             f = show;
         }
         const auto problems = check_pair(v.gxp, f.gxp);
@@ -304,7 +305,7 @@ int main(int argc, char** argv) {
             for (unsigned v = 0; v < 3; ++v) { s.vertex = v; s.instance = 0; r[v] = s.run(); if (!r[v].error.empty()) { std::printf("%s: %s\n", name.c_str(), r[v].error.c_str()); return 1; } }
             for (const auto& q : {std::pair<int, int>{0, 0}, {8, 5}, {20, 20}, {28, 3}})
                 for (const gxm::Output& o : s.interface.outputs) {
-                    const int column = o.kind == gxm::Output::Position ? 0 : o.kind == gxm::Output::Location ? (o.location == 0 ? 1 : o.location == 1 ? 2 : 3) : -1;
+                    const int column = o.kind == gxm::Output::Position ? 0 : o.kind == gxm::Output::Location ? (o.location == 0 ? 1 : o.location == 1 ? 2 : o.location == 4 ? 3 : -1) : -1; // what show_varyings reads
                     if (column < 0) continue;
                     const int x = q.first + column, y = q.second;
                     const float w1 = (float(x) + 0.5f) / (2 * size), w2 = (float(y) + 0.5f) / (2 * size);

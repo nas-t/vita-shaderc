@@ -5,7 +5,7 @@
 
 namespace test {
 
-struct Shader { std::string group, name; vsc::Stage stage; std::string source; float tolerance; };
+struct Shader { std::string group, name; vsc::Stage stage; std::string source; float tolerance; bool relaxed = false; };
 const std::vector<Shader>& shaders();
 
 } // namespace test

@@ -1,3 +1,5 @@
+#include <set>
+
 #include "check.hpp"
 #include "vita_shaderc/compiler.hpp"
 #include "vita_shaderc/spirv/analyzer.hpp"
@@ -94,4 +96,54 @@ void main() { float s = 0; for (int i = 0; i < n; ++i) { if (s > x) continue; if
         for (int n : f.blocks[k].next) if (n <= int(k)) { CHECK_EQUAL(n, l[0].header); CHECK_EQUAL(int(k), l[0].last); }
     }
     CHECK_EQUAL(f.blocks[size_t(l[0].header)].merge, f.blocks[size_t(l[0].last) + 1].label);
+}
+TEST(spirv, "GLSL ES 1.00 only with its option") {
+    const char* const f = "#version 100\nprecision mediump float;\nvarying vec2 v;\nvoid main() { gl_FragColor = vec4(v, 0.0, 1.0); }";
+    CHECK(message(compile_glsl(f, stage(Stage::Fragment)), "--es100"));
+    Options o = stage(Stage::Fragment);
+    o.es100 = true;
+    CHECK(compile_glsl(f, o).ok);
+    CHECK(message(compile_glsl(f, o), "the varyings get their places by name"));
+    CHECK(message(compile_glsl("#version 300 es\nprecision mediump float; out vec4 c; void main() { c = vec4(1.0); }", o), "only version 1.00"));
+    CHECK(message(compile_glsl("#version 450\nvoid main() {}", o), "only version 1.00"));
+    // The rules and line numbers of the old language
+    CHECK(message(compile_glsl("precision mediump float;\n\nvoid main() { float x = 1; gl_FragColor = vec4(x); }", o), ":3:"));
+    CHECK(!compile_glsl("precision mediump float;\nvoid main() { gl_FragData[1] = vec4(1.0); }", o).ok);
+    CHECK(message(compile_glsl("precision mediump float;\nuniform float buffer; void main() { gl_FragColor = vec4(buffer); }", o), "keyword"));
+    CHECK(message(compile_glsl("precision mediump float;\nvoid main() { gl_FragColor = gl_FragCoord; }", o), "from the top"));
+    o.defines = {"SIZE=2.0"};
+    CHECK(compile_glsl("precision mediump float;\nvoid main() { gl_FragColor = vec4(SIZE); }", o).ok);
+}
+TEST(spirv, "GLSL ES 1.00, both stages give varyings the same places") {
+    // The fragment shader leaves one out, so its own order would not fit.
+    const std::string v = "attribute vec4 p; varying vec2 a; varying mat3 b; varying vec4 c; void main() { gl_Position = p; a = p.xy; b = mat3(1.0); c = p; }";
+    const std::string f = "precision mediump float; varying vec4 c; varying vec2 a; void main() { gl_FragColor = c + a.xyxy; }";
+    Options x = stage(Stage::Vertex), y = stage(Stage::Fragment);
+    x.es100 = y.es100 = true;
+    x.es100_pair = f;
+    y.es100_pair = v;
+    const Result r = compile_glsl(v, x), t = compile_glsl(f, y);
+    CHECK(r.ok && t.ok);
+    CHECK(check_pair(r.gxp, t.gxp).empty());
+    const spirv::Module m = spirv::parse(t.spirv);
+    int found = 0;
+    for (const auto& i : m.variables) {
+        if (m.name(i.id) == "a") { ++found; CHECK_EQUAL(m.decoration(i.id, spv::DecorationLocation, -1), 0); }
+        if (m.name(i.id) == "c") { ++found; CHECK_EQUAL(m.decoration(i.id, spv::DecorationLocation, -1), 4); }
+    }
+    CHECK_EQUAL(found, 2);
+    y.es100_pair = "attribute vec4 p; varying vec3 a; void main() { gl_Position = p; a = p.xyz; }";
+    CHECK(message(compile_glsl(f, y), "vec3 in the other shader"));
+}
+TEST(spirv, "GLSL ES 1.00, samplers in structures have units of their own") {
+    Options o = stage(Stage::Fragment);
+    o.es100 = true;
+    const Result r = compile_glsl("precision mediump float; struct S { sampler2D t; float k; }; uniform S q[2]; uniform sampler2D a;\n"
+                                  "void main() { gl_FragColor = texture2D(q[0].t, vec2(0.5)) * q[1].k + texture2D(q[1].t, vec2(0.5)) + texture2D(a, vec2(0.2)); }", o);
+    CHECK(r.ok);
+    std::set<int> units;
+    const spirv::Module m = spirv::parse(r.spirv);
+    for (const auto& i : m.variables) if (i.ops[0] == spv::StorageClassUniformConstant) units.insert(m.decoration(i.id, spv::DecorationBinding, -1));
+    CHECK_EQUAL(units.size(), size_t(3));
+    CHECK(std::string(r.gxp.begin(), r.gxp.end()).find("/*") == std::string::npos);
 }

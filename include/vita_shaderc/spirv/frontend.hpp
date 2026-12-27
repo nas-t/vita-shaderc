@@ -8,6 +8,10 @@ namespace vsc::spirv {
 // Follows the conventions of Vulkan 1.0. Messages of glslang go to `messages`.
 std::vector<uint32_t> compile(const std::string& source, const Options&, std::vector<std::string>& messages);
 
+// For everything that uses glslang
+std::string macros(const Options&);
+void split_messages(const std::string& log, std::vector<std::string>& out);
+
 void validate(const std::vector<uint32_t>&);
 
 // Brings a module into the form that the backend translates: one function,

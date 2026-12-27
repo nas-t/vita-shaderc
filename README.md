@@ -40,12 +40,15 @@ How GLSL maps to GXM:
 | `layout(binding = b) uniform sampler2D` / `samplerCube` | texture unit b |
 | `layout(location = 0) out vec4` of a fragment shader | colour, four 16-bit floats |
 
+Shaders for OpenGL ES 2.0 and WebGL (GLSL ES 1.00) work with the option `--es100`, see [GLSL ES 1.00](docs/glsl-es.md).
+
 Everything that the compiler cannot translate is an error with a message. A construct that is translated
 with a different meaning gives a warning (see `docs/spirv-support.md`).
 
 ## Documentation
 
 - [architecture](docs/architecture.md)
+- [GLSL ES 1.00](docs/glsl-es.md)
 - [supported SPIR-V](docs/spirv-support.md)
 - [USSE instructions](docs/usse-instructions.md)
 - [GXP format](docs/gxp-format.md)

@@ -78,6 +78,7 @@ Uniforms map_uniforms(const spirv::Module& m) {
                 for (size_t k = 0; k < e.members.size(); ++k) {
                     const auto n = m.member_names.find({id, uint32_t(k)});
                     const std::string part = n == m.member_names.end() ? "member" + std::to_string(k) : n->second;
+                    if (part.rfind("/*", 0) == 0) continue; // glslang took a sampler out of the structure and left this
                     add(e.members[k], name.empty() ? part : name + "." + part, offset + m.member_decoration(id, uint32_t(k), spv::DecorationOffset, 0),
                         m.member_decoration(id, uint32_t(k), spv::DecorationMatrixStride, 0), m.member_decoration(id, uint32_t(k), spv::DecorationRowMajor, 0) != 0);
                 }

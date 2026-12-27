@@ -16,6 +16,8 @@ const char* const usage =
     "  -S vert|frag     shader stage, otherwise it comes from the file name\n"
     "  -D NAME[=VALUE]  define a macro\n"
     "  --relaxed        allow uniforms outside of blocks; they go to the default uniform buffer\n"
+    "  --es100          the source is GLSL ES 1.00 (OpenGL ES 2.0, WebGL)\n"
+    "  --pair FILE      with --es100: source of the other stage, so that the varyings fit\n"
     "  --emit-spirv     write SPIR-V and stop\n"
     "  --analyze        print interfaces and operations and stop\n"
     "  --dump-spirv     print the SPIR-V that the backend translates\n"
@@ -47,7 +49,7 @@ bool write(const std::string& path, const void* data, size_t size) {
 
 int main(int argc, char** argv) {
     vsc::Options options;
-    std::string input, output, first;
+    std::string input, output, first, pair;
     bool spirv = false, analyze = false, dump = false, check = false;
     for (int k = 1; k < argc; ++k) {
         const std::string a = argv[k];
@@ -65,6 +67,8 @@ int main(int argc, char** argv) {
         } else if (a == "-D") options.defines.push_back(value());
         else if (a.compare(0, 2, "-D") == 0) options.defines.push_back(a.substr(2));
         else if (a == "--relaxed") options.relaxed = true;
+        else if (a == "--es100") options.es100 = true;
+        else if (a == "--pair") pair = value();
         else if (a == "--emit-spirv") spirv = true;
         else if (a == "--analyze") analyze = true;
         else if (a == "--dump-spirv") dump = true;
@@ -88,6 +92,8 @@ int main(int argc, char** argv) {
         return problems.empty() ? 0 : 1;
     }
     if (!read(input, data)) return 1;
+    if (!pair.empty() && !options.es100) { std::fprintf(stderr, "--pair needs --es100\n"); return 2; }
+    if (!pair.empty() && !read(pair, options.es100_pair)) return 1;
     options.name = input;
     const vsc::Target target = spirv ? vsc::Target::Spirv : analyze ? vsc::Target::Analysis : vsc::Target::Gxp;
     vsc::Result r;

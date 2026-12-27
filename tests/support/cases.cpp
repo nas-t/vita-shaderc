@@ -4,6 +4,8 @@
 #include <cstdlib>
 #include <fstream>
 
+#include "vita_shaderc/spirv/es100.hpp"
+
 namespace test {
 
 const std::vector<Shader>& shaders() {
@@ -379,6 +381,40 @@ layout(std140, binding = 0) uniform Bones { mat4 bones[4]; vec4 color[4]; };
         std::ifstream file(path);
         group = "probe";
         for (std::string line; std::getline(file, line);) if (!line.empty()) fragment(line, line.find(';') == std::string::npos ? "o = vec4(" + line + ");" : line);
+    }
+    group = "GLSL ES 1.00";
+    {
+    // The translated shader is what runs. Varyings get their places by name.
+    auto es = [&](vsc::Stage stage, const std::string& name, const std::string& source, float tolerance = 2e-3f) {
+        vsc::Options options;
+        options.stage = stage;
+        options.name = name;
+        std::vector<std::string> messages;
+        std::string text;
+        try { text = vsc::spirv::translate_es100(source, options, messages); }
+        catch (const vsc::Error& e) { for (const std::string& m : messages) text += m + "\n"; text += e.what(); } // no shader, so the test fails
+        list.push_back({group, name, stage, text, tolerance, true});
+    };
+    const std::string head = "#ifdef GL_ES\nprecision mediump float;\n#endif\nvarying vec4 a, b; varying highp vec2 uv;\nuniform sampler2D texture; uniform samplerCube sky;\nuniform vec4 u; uniform mat4 m; uniform float s; uniform vec3 list[3];\n";
+    auto pixel = [&](const std::string& name, const std::string& code) { es(vsc::Stage::Fragment, name, head + (code.find("void main") == std::string::npos ? "void main() { " + code + " }" : code)); };
+    pixel("colour", "gl_FragColor = a * u + b;");
+    pixel("first colour of a list", "gl_FragData[0] = m * a;");
+    pixel("texture with a common name", "gl_FragColor = texture2D(texture, uv) * u;");
+    pixel("bias and projection", "gl_FragColor = texture2D(texture, uv, 0.0) + texture2DProj(texture, vec3(uv, 1.5)) * 0.5 + texture2DProj(texture, vec4(uv, 0.0, 2.0));");
+    pixel("cube", "gl_FragColor = textureCube(sky, a.xyz + vec3(0.0, 0.0, 2.0)) * 0.5;");
+    es(vsc::Stage::Fragment, "extensions", "#extension GL_EXT_shader_texture_lod : require\n#extension GL_OES_standard_derivatives : enable\n" + head
+        + "void main() { gl_FragColor = texture2DLodEXT(texture, uv, 1.0) + vec4(fwidth(uv.x), dFdx(uv.y), 0.0, 0.0); }");
+    pixel("macros", "\n#define SCALE(x) ((x) * 0.5 + 0.25)\n#if __VERSION__ == 100\ngl_FragColor = SCALE(a);\n#else\ngl_FragColor = vec4(9.0);\n#endif\n");
+    pixel("loop and list", "vec3 r = vec3(0.0); for (int i = 0; i < 3; i++) r += list[i] * a.xyz; gl_FragColor = vec4(r, 1.0);");
+    pixel("names that became keywords", "mediump float sample = a.x; vec3 buffer = b.xyz * s; gl_FragColor = vec4(buffer + sample, 1.0);");
+    pixel("names that became functions", "float round(float x) { return floor(x + 0.5) * 2.0; } highp mat3 transpose(highp mat3 x) { return x * 2.0; }\nvoid main() { gl_FragColor = vec4(transpose(mat3(m[0].xyz, m[1].xyz, m[2].xyz)) * a.xyz, round(b.x * 3.0)); }");
+    pixel("texture as an argument", "vec4 get(sampler2D from, lowp vec2 at) { return texture2D(from, at); }\nvoid main() { gl_FragColor = get(texture, uv) + get(texture, uv.yx); }");
+    pixel("discard and conditions", "if (a.x < 0.0 && b.y > 0.2) discard; bvec3 c = lessThan(a.xyz, b.xyz); gl_FragColor = any(c) ? vec4(a.xyz, 1.0) : u;");
+    pixel("lights", "struct Light { vec3 at; float power; };\nvec3 shine(const in Light l, vec3 n) { return l.at * max(dot(n, normalize(l.at)), 0.0) * l.power; }\n"
+                    "void main() { Light l; l.at = u.xyz; l.power = s; vec3 n = normalize(a.xyz + vec3(0.0, 0.0, 2.0)); gl_FragColor = vec4(shine(l, n) + pow(abs(b.x), 4.0), 1.0); }");
+    const std::string vertex_es = "attribute vec4 a; attribute vec3 b; attribute vec2 uv;\nuniform mat4 m; uniform vec4 u; uniform mat3 n; uniform float s;\nvarying vec4 o; varying vec3 q; varying vec2 r[2], t;\n";
+    es(vsc::Stage::Vertex, "vertex, position and varyings", vertex_es + "void main() { gl_Position = m * a; o = a * u; q = n * b; r[0] = uv; r[1] = uv.yx; t = uv * s; }", 1e-3f);
+    es(vsc::Stage::Vertex, "vertex, invariant", "#pragma STDGL invariant(all)\ninvariant gl_Position;\n" + vertex_es + "void main() { gl_Position = a * s + u; o = gl_Position; q = normalize(b + vec3(0.0, 3.0, 0.0)); r[0] = r[1] = vec2(0.0); t = r[0] + uv; }", 1e-3f);
     }
     return list;
     }();

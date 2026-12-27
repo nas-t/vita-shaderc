@@ -21,6 +21,8 @@ struct Options {
     Stage stage = Stage::Unknown;
     std::vector<std::string> defines;      // NAME or NAME=VALUE
     bool relaxed = false;                  // plain uniforms outside of blocks are allowed
+    bool es100 = false;                    // the source is GLSL ES 1.00, see docs/glsl-es.md
+    std::string es100_pair;                // source of the other stage, so that both number the varyings alike
     bool optimize = true;                  // SPIRV-Tools passes that are not required
     bool wide = true;                      // arithmetic with up to four numbers at once
     bool half = true;                      // textures write 16-bit colours straight to the output

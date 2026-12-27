@@ -8,6 +8,7 @@
 #include "vita_shaderc/gxp/writer.hpp"
 #include "vita_shaderc/spirv/algebra.hpp"
 #include "vita_shaderc/spirv/analyzer.hpp"
+#include "vita_shaderc/spirv/es100.hpp"
 #include "vita_shaderc/spirv/frontend.hpp"
 #include "vita_shaderc/spirv/parser.hpp"
 
@@ -57,10 +58,20 @@ void translate(Result& r, const Options& o, Target target) {
 Result compile_glsl(const std::string& source, const Options& o, Target target) {
     Result r;
     try {
-        r.spirv = spirv::compile(source, o, r.messages);
+        if (o.es100) {
+            Options plain = o; // the macros are expanded
+            plain.defines.clear();
+            plain.relaxed = true;
+            r.spirv = spirv::compile(spirv::translate_es100(source, o, r.messages), plain, r.messages);
+        } else r.spirv = spirv::compile(source, o, r.messages);
         translate(r, o, target);
         r.ok = true;
-    } catch (const std::exception& e) { r.messages.push_back("error: " + o.name + ": " + e.what()); }
+    } catch (const std::exception& e) {
+        r.messages.push_back("error: " + o.name + ": " + e.what());
+        if (!o.es100 && r.spirv.empty())
+            for (const char* w : {"#version 100", "attribute ", "varying ", "gl_FragColor"})
+                if (source.find(w) != std::string::npos) { r.messages.push_back("note: " + o.name + ": this looks like GLSL ES 1.00, which needs the option --es100"); break; }
+    }
     return r;
 }
 Result compile_spirv(const std::vector<uint32_t>& words, const Options& o, Target target) {

@@ -23,6 +23,7 @@ void check(const char* group) {
         for (int mode = 0; mode < 3; ++mode) {
             test::Run r;
             r.tolerance = s.tolerance;
+            r.options.relaxed = s.relaxed;
             r.options.optimize = mode != 1;
             r.options.schedule = mode != 2;
             const std::string e = test::compare(s.source, s.stage, r);
@@ -49,6 +50,7 @@ TEST(backend, "derivatives and built-in inputs") { check("derivatives and built-
 TEST(backend, "discard and depth") { check("discard and depth"); }
 TEST(backend, "joined steps") { check("joined steps"); }
 TEST(backend, "3D") { check("3D"); }
+TEST(backend, "GLSL ES 1.00") { check("GLSL ES 1.00"); }
 TEST(backend, "vertex programs") { check("vertex programs"); }
 
 // Whole files: those of the time measurement and those in the folder that the

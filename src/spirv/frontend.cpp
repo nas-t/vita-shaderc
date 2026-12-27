@@ -13,18 +13,6 @@
 namespace vsc::spirv {
 namespace {
 
-void split(const std::string& log, std::vector<std::string>& out) {
-    size_t at = 0;
-    while (at < log.size()) {
-        size_t end = log.find('\n', at);
-        if (end == std::string::npos) end = log.size();
-        std::string line = log.substr(at, end - at);
-        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
-        if (!line.empty()) out.push_back(line);
-        at = end + 1;
-    }
-}
-
 struct Messages {
     std::string errors;
     spvtools::MessageConsumer consumer() {
@@ -36,9 +24,30 @@ struct Messages {
 
 } // namespace
 
-std::vector<uint32_t> compile(const std::string& source, const Options& o, std::vector<std::string>& messages) {
+void split_messages(const std::string& log, std::vector<std::string>& out) {
+    size_t at = 0;
+    while (at < log.size()) {
+        size_t end = log.find('\n', at);
+        if (end == std::string::npos) end = log.size();
+        std::string line = log.substr(at, end - at);
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        if (!line.empty()) out.push_back(line);
+        at = end + 1;
+    }
+}
+
+std::string macros(const Options& o) {
     static std::once_flag once;
     std::call_once(once, [] { glslang::InitializeProcess(); });
+    std::string r = "#define VITA 1\n";
+    for (const std::string& d : o.defines) {
+        const size_t eq = d.find('=');
+        r += "#define " + d.substr(0, eq) + " " + (eq == std::string::npos ? "1" : d.substr(eq + 1)) + "\n";
+    }
+    return r;
+}
+
+std::vector<uint32_t> compile(const std::string& source, const Options& o, std::vector<std::string>& messages) {
     if (o.stage == Stage::Unknown) throw Error("the shader stage is not known");
     const EShLanguage stage = o.stage == Stage::Vertex ? EShLangVertex : EShLangFragment;
     glslang::TShader shader(stage);
@@ -46,11 +55,7 @@ std::vector<uint32_t> compile(const std::string& source, const Options& o, std::
     const int length = int(source.size());
     const char* name = o.name.c_str();
     shader.setStringsWithLengthsAndNames(&text, &length, &name, 1);
-    std::string preamble = "#define VITA 1\n";
-    for (const std::string& d : o.defines) {
-        const size_t eq = d.find('=');
-        preamble += "#define " + d.substr(0, eq) + " " + (eq == std::string::npos ? "1" : d.substr(eq + 1)) + "\n";
-    }
+    const std::string preamble = macros(o);
     shader.setPreamble(preamble.c_str());
     shader.setEnvInput(glslang::EShSourceGlsl, stage, glslang::EShClientVulkan, 100);
     shader.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_0);
@@ -65,12 +70,12 @@ std::vector<uint32_t> compile(const std::string& source, const Options& o, std::
     }
     const EShMessages rules = EShMessages(EShMsgSpvRules | EShMsgVulkanRules);
     const bool parsed = shader.parse(GetDefaultResources(), 450, false, rules);
-    split(shader.getInfoLog(), messages);
+    split_messages(shader.getInfoLog(), messages);
     if (!parsed) throw Error("GLSL: the shader has errors");
     glslang::TProgram program;
     program.addShader(&shader);
     if (!program.link(rules) || (o.relaxed && !program.mapIO())) {
-        split(program.getInfoLog(), messages);
+        split_messages(program.getInfoLog(), messages);
         throw Error("GLSL: the shader has errors");
     }
     std::vector<uint32_t> words;
