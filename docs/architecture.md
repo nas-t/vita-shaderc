@@ -20,7 +20,8 @@ There is no intermediate representation of our own. `backend/value_mapping` is a
    `spirv/algebra` rewrites the arithmetic of the SPIR-V code itself: normalize, length and distance become steps that
    others can share, the same calculation is done once, factors that are the same for all pixels are multiplied
    first, sums are ordered so that products join them, and common factors are taken out (a * x + b * x * y becomes
-   x * (a + b * y)).
+   x * (a + b * y)). (x - a) * b becomes x * b - a * b if a and b are the same for all pixels, and dot products that differ
+   only in signs, also the one in `reflect`, are calculated once.
 3. **Use of values.** For every component: needed or not, first and last position. Work that only depends on
    uniforms moves to the secondary program, which runs once for each draw call.
 4. **Translation.** Blocks are visited in order. Registers are taken when a value appears and given back

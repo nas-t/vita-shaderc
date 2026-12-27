@@ -80,6 +80,14 @@ void Generator::find_half_values() {
         for (int l : present(*from.at(id))) for (const Instruction* u : use.users(id, l)) r.insert(u);
         return r;
     };
+    // A sum that is the colour itself belongs to usse::half_sums, with all that only leads there.
+    std::set<Id> colour;
+    for (auto id = order.rbegin(); id != order.rend(); ++id) {
+        const std::set<const Instruction*> u = users(*id);
+        if (!u.empty() && std::all_of(u.begin(), u.end(), [&](const Instruction* x) { return colour.count(x->id) || x->op == spv::OpReturn || x->op == spv::OpStore; })) colour.insert(*id);
+    }
+    for (Id id : colour) halves.erase(id);
+    order.erase(std::remove_if(order.begin(), order.end(), [&](Id id) { return colour.count(id) != 0; }), order.end());
     // Everything that does not fit goes, until all the rest does. Only one texture that
     // the hardware reads in advance can have 16 bits, the last one.
     auto reduce = [&](int early) {

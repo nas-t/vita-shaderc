@@ -20,6 +20,7 @@ public:
     Algebra(Module& module, Function& function, bool take_out) : m(module), f(function), factors(take_out) {}
     void run() {
         index();
+        for (const Block& b : f.blocks) for (const Instruction& i : b.code) if (i.op == spv::OpDot) ++dots[unsigned_pair(i.ops[0], i.ops[1])]; else if (i.op == spv::OpExtInst && i.ops[0] == m.glsl && i.ops[1] == GLSLstd450Reflect) ++dots[unsigned_pair(i.ops[2], i.ops[3])];
         each([&](const Instruction& i) { roots(i); });
         share();
         each([&](const Instruction& i) { product(i); });
@@ -35,6 +36,8 @@ private:
     std::map<Id, Instruction> defined; // copies: the blocks change
     std::map<Id, int> block, uses;
     std::map<Id, bool> steady;         // the same for all pixels or vertices
+    std::map<std::pair<Id, Id>, int> dots; // how often two vectors are multiplied, whatever their signs
+    std::set<Id> factor_of;            // used by products
     std::vector<Instruction> out;      // the block that is being rewritten
     int here = 0;
 
@@ -43,10 +46,11 @@ private:
         block.clear();
         uses.clear();
         steady.clear();
+        factor_of.clear();
         for (size_t b = 0; b < f.blocks.size(); ++b)
             for (const Instruction& i : f.blocks[b].code) {
                 if (i.id) { defined[i.id] = i; block[i.id] = int(b); }
-                for_each_id(i, [&](Id id, size_t) { ++uses[id]; });
+                for_each_id(i, [&](Id id, size_t) { ++uses[id]; if (is_product(i.op) && !precise(i.id)) factor_of.insert(id); });
             }
     }
     // Calls g for every instruction, which writes it or something else to `out`.
@@ -103,11 +107,33 @@ private:
         return steady[id] = r;
     }
 
+    std::pair<Id, Id> unsigned_pair(Id a, Id b) const {
+        for (Id* x : {&a, &b}) { const Instruction* d = definition(*x); if (d && d->op == spv::OpFNegate) *x = d->ops[0]; }
+        return std::minmax({a, b});
+    }
+    // The product without a sign that all of an operand has
+    Id dot(Id a, Id b) {
+        const auto p = unsigned_pair(a, b);
+        return emit(spv::OpDot, m.type_of(a).element, {p.first, p.second});
+    }
     // normalize, length and distance with separate steps, which others may share
     void roots(const Instruction& i) {
         if (i.op == spv::OpDot && !precise(i.id)) {
             const Instruction *a = definition(i.ops[0]), *b = definition(i.ops[1]);
             if (a && b && a->op == spv::OpFNegate && b->op == spv::OpFNegate) { emit(i.op, i.type, {a->ops[0], b->ops[0]}, i.id); return; }
+            // One sign goes to the result, so that dot(-a, b) and dot(a, b) are calculated once.
+            if (((a && a->op == spv::OpFNegate) || (b && b->op == spv::OpFNegate)) && dots[unsigned_pair(i.ops[0], i.ops[1])] > 1) { emit(spv::OpFNegate, i.type, {dot(i.ops[0], i.ops[1])}, i.id); return; }
+        }
+        if (i.op == spv::OpExtInst && i.ops[0] == m.glsl && i.ops[1] == GLSLstd450Reflect && !precise(i.id) && m.type(i.type).kind == Type::Vector) {
+            // a - 2 * dot(n, a) * n, where others may need the same product
+            const Id a = i.ops[2], number = m.type(i.type).element;
+            const Instruction *d = definition(a), *t = definition(i.ops[3]);
+            const Id n = t && t->op == spv::OpFNegate ? t->ops[0] : i.ops[3]; // the sign of n does not matter
+            const bool minus = d && d->op == spv::OpFNegate;
+            const Id p = dot(n, a);
+            const Id v = emit(spv::OpVectorTimesScalar, i.type, {n, emit(spv::OpFAdd, number, {p, p})});
+            emit(minus ? spv::OpFAdd : spv::OpFSub, i.type, minus ? std::vector<uint32_t>{v, a} : std::vector<uint32_t>{a, v}, i.id);
+            return;
         }
         if (i.op == spv::OpFDiv && !precise(i.id)) {
             // a / sqrt(x) needs one step less with the reciprocal root.
@@ -240,6 +266,35 @@ private:
         return false;
     }
 
+    Id scale(Id x, Id by) {
+        const Instruction* d = is_steady(x) ? nullptr : inner(x);
+        if (d && is_product(d->op) && is_steady(d->ops[0]) != is_steady(d->ops[1])) {
+            const Id fixed = d->ops[is_steady(d->ops[0]) ? 0 : 1], other = d->ops[is_steady(d->ops[0]) ? 1 : 0];
+            return times(other, times(fixed, by, 0), 0);
+        }
+        return times(x, by, 0);
+    }
+    // (x - a) * b is x * b - a * b, one step if a and b are the same for all pixels.
+    bool spread(const Instruction& i, const std::vector<Id>& all, const std::vector<Id>& own) {
+        if (all.empty() || (inner(i.id) && factor_of.count(i.id))) return false; // the whole product comes later
+        for (size_t k = 0; k < own.size(); ++k) {
+            const Instruction* d = inner(own[k]);
+            if (!d || !is_sum(d->op) || is_steady(d->ops[0]) == is_steady(d->ops[1])) continue;
+            const Instruction sum = *d;
+            const Id b = join(all);
+            // A vector times a number stays short only if the sum is a vector as well.
+            if (m.type_of(b).kind == Type::Vector && m.type_of(sum.id).kind != Type::Vector) return false;
+            std::vector<Id> rest = own;
+            rest.erase(rest.begin() + long(k));
+            const Id x = scale(sum.ops[0], b), y = scale(sum.ops[1], b);
+            const Id r = emit(sum.op, sum.type, {x, y}, rest.empty() ? i.id : 0);
+            if (!rest.empty()) times(join(rest), r, i.id);
+            steady.erase(i.id);
+            return true;
+        }
+        return false;
+    }
+
     // Factors that are the same for all pixels are multiplied first, once for all.
     // Then come single numbers, because a vector takes more instructions.
     void product(const Instruction& i) {
@@ -260,6 +315,7 @@ private:
         }
         std::vector<Id> all, own; // steady ones and others
         for (Id x : parts) (is_steady(x) ? all : own).push_back(x);
+        if (factors && spread(i, all, own)) return;
         const int vectors = int(std::count_if(own.begin(), own.end(), vector)), numbers = int(own.size()) - vectors;
         const bool mixed = vectors && numbers, steady_vector = std::any_of(all.begin(), all.end(), vector);
         int now = std::max(numbers - 1, 0) + (std::max(vectors - 1, 0) + mixed) * price(i.id);

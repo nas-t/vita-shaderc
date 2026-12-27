@@ -309,6 +309,10 @@ layout(std140, binding = 0) uniform Bones { mat4 bones[4]; vec4 color[4]; };
         fragment("ways, made up " + std::to_string(seed), code + "o = x * 0.5 + y.yzwx * 0.25 - z;", 1e-2f);
     }
     fragment("pairs, the same factor in both programs", "float x = dot(vec4(u.xyz, 1.0), u), y = dot(vec4(a.xyz, 1.0), u); o = vec4(b.xyz * y + b.zxy * a.x, y + x) * 0.1;", 5e-3f);
+    fragment("sums times uniforms", "vec3 p = (a.xyz - u.xyz) * u.w; float q = (a.w * 0.5 - u.x) * u.y * 0.3, r = (u.z - b.x) * b.y * u.w; o = vec4(p * 0.2 + q, r) * 0.2;", 5e-3f);
+    fragment("sums times uniforms, both signs", "vec3 p = (u.xyz - a.xyz * u.w) * 0.5; vec2 q = (a.xy + u.zw) * u.x; float r = (b.x + u.y) * u.z; vec3 s = (r + 0.5) * u.xyz; o = vec4(p + s, q.x * q.y + r) * 0.1;", 5e-3f);
+    fragment("products with signs", "vec3 n = normalize(a.xyz + vec3(0.0, 0.0, 2.0)); float x = dot(n, b.xyz), y = dot(-n, b.xyz), z = dot(n, -u.xyz), w = dot(-n, -u.xyz); o = vec4(x + 2.0 * y, z, w, x * w) * 0.1;", 5e-3f);
+    fragment("reflections with signs", "vec3 n = normalize(a.xyz + vec3(0.0, 0.0, 2.0)); vec3 p = reflect(-b.xyz, n), q = reflect(b.xyz, n), r = reflect(u.xyz, -n); vec2 s = reflect(a.xy, u.zw); o = vec4(p + q.yzx * 0.5 + r, s.x + s.y + dot(n, b.xyz)) * 0.1;", 5e-3f);
     // Sums, products, roots and powers side by side, so that many kinds of pairs come up
     for (unsigned seed = 1; seed <= 60; ++seed) {
         unsigned state = seed * 2246822519u;
