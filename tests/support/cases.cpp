@@ -1,3 +1,4 @@
+#include <functional>
 #include "cases.hpp"
 
 #include <cstdlib>
@@ -227,12 +228,139 @@ layout(std140, binding = 0) uniform Bones { mat4 bones[4]; vec4 color[4]; };
     fragment("texels, uniform factor", "o = texture(tex, uv + 0.1) * u + texture(tex, uv - 0.1) * 0.5;", 5e-3f);
     fragment("texels and discard", "o = texture(tex, uv + 0.1) * 0.5 + texture(tex, uv - 0.1) * 0.5; if (a.x < 0.0) discard;");
 }
+    group = "3D";
+    {
+    // Array indices from numbers, also with fractions, and neighbours in a buffer
+    fragment("index from a number", "o = block.list[int(min(abs(a.x) * 2.9, 6.9))] + block.weights[int(min(abs(b.y) * 1.7, 5.4))];");
+    fragment("index from a number, unsigned", "o = block.list[uint(min(abs(a.y) * 3.3, 7.9))] * b;");
+    fragment("index with factor and sum", "int k = int(min(abs(a.x) * 0.9, 1.0)) * 3; o = block.list[k] * a.x + block.list[k + 1] * a.y + block.list[k + 2] * a.z;", 4e-3f);
+    fragment("index with factor and sum, integers", "int k = (i.x & 1) * 2; o = block.list[k + 1] * a.x + block.list[k * 2 + 3] * a.y + block.list[k + 2].wzyx;", 4e-3f);
+    fragment("index used twice", "int k = int(min(abs(a.x) * 2.9, 6.9)); o = block.list[k] + float(k);");
+    fragment("neighbours in a buffer", "o = block.list[0] * a.x + block.list[1] * a.y + block.list[2] * a.z + block.list[5]; o.x += block.weights[0] * block.weights[1] + block.weights[5];", 5e-3f);
+    fragment("neighbours in a buffer, one word twice", "float k = block.list[1].x; if (a.x > 0.0) k += b.x; vec4 c = block.list[1] * a.y + block.list[2]; o = c * block.list[1].x + k;", 5e-3f);
+    fragment("neighbours in a buffer, parts", "o = vec4(block.list[3].y, block.list[4].xw, block.list[3].z) * a + block.list[4].yzyz;", 5e-3f);
+    // Lanes with constants, matrices with the last number 1
+    fragment("constant lanes", "vec4 x = vec4(a.x, 0.5, b.y, 1.0), y = vec4(b.x, 2.0, 1.0, a.w); o = x * y + vec4(0.0, 1.0, a.z, 0.0); o = o * 2.0 - 1.0;");
+    fragment("constant lanes, matrix", "vec4 p = m * vec4(a.xy * 2.0 - 1.0, a.z, 1.0); vec4 q = m * vec4(1.0, b.xyz); o = p * 0.5 + q;", 5e-3f);
+    // Signs of products with three and four lanes
+    fragment("signs, interpolation", "float l = dot(a.xyz, vec3(0.3, 0.6, 0.1)); vec3 c = mix(vec3(l), a.xyz, 1.2); o = vec4(c * c, l);", 5e-3f);
+    fragment("signs, interpolation of four", "float l = dot(a, b); vec4 c = mix(vec4(l), a * u, 1.7); o = c - c.wzyx * b.x;", 1e-2f);
+    fragment("signs, reflection", "vec3 n1 = normalize(a.xyz + vec3(0.0, 0.0, 3.0)), v = normalize(b.xyz + vec3(0.1)); vec3 r = v - 2.0 * dot(v, n1) * n1; o = vec4(r, dot(-r, u.xyz)); o.xyz -= n1 * o.w;", 1e-2f);
+    fragment("signs, products", "vec3 x = a.xyz * b.x, y = b.xyz * a.y; vec3 z = -x * y.x + a.zxy, q = z * -y - x, t = -(q * z) - y; o = vec4(t * 0.1 + q, dot(z, -t));", 2e-2f);
+    // Two operations at once: roots, powers and products of vectors next to each other
+    fragment("pairs, two lights", "vec3 n1 = normalize(a.xyz + vec3(0.0, 0.0, 2.0)), l1 = u.xyz - b.xyz, l2 = w.xyz - b.xyz; float d1 = dot(l1, l1) + 0.1, d2 = dot(l2, l2) + 0.1; vec3 c = max(dot(n1, l1 * inversesqrt(d1)), 0.0) / d1 * vec3(1.0, 0.5, 0.25) + max(dot(n1, l2 * inversesqrt(d2)), 0.0) / d2 * vec3(0.2, 0.5, 1.0); o = vec4(c, d1);", 1e-2f);
+    fragment("pairs, powers", "vec3 c = pow(abs(a.xyz) + 0.1, vec3(2.2)); vec3 d1 = pow(abs(b.xyz) + 0.2, vec3(0.45)); o = vec4(c * d1 + exp2(a.xyz * 0.5), log2(abs(b.w) + 1.0));", 2e-2f);
+    fragment("pairs, tone", "vec3 c = abs(a.xyz) * 1.5; c = c * (2.51 * c + 0.03) / (c * (2.43 * c + 0.59) + 0.14); float l = dot(c, vec3(0.299, 0.587, 0.114)); c = mix(vec3(l), c, 1.2); vec2 q = b.xy - 0.5; o = vec4(c * (1.0 - dot(q, q) * 0.3), 1.0);", 1e-2f);
+    fragment("pairs, surface", "vec3 n1 = normalize(a.xyz + vec3(0.0, 0.0, 2.0)), v = normalize(vec3(0.5, 0.5, 2.0) - b.xyz), l = normalize(vec3(0.3, 0.6, 0.8)), h = normalize(l + v); float r = 0.4, nh = max(dot(n1, h), 0.0), nl = max(dot(n1, l), 0.0), nv = max(dot(n1, v), 0.001), t = nh * nh * (r - 1.0) + 1.0, g = 1.0 / ((nl * 0.7 + 0.3) * (nv * 0.7 + 0.3)); vec3 f = vec3(0.04, 0.3, 0.6) + vec3(0.96, 0.7, 0.4) * pow(1.0 - max(dot(h, v), 0.0), 5.0); o = vec4(f * (r * g * 0.25 / (t * t)) + (1.0 - f) * nl, nv);", 2e-2f);
+    fragment("pairs, fractions", "vec3 x = fract(a.xyz * 3.0) - 0.5; float l = 1.0 / (dot(x, x) + 0.5); vec3 y = x * l + fract(b.xyz); o = vec4(y * inversesqrt(l), l);", 1e-2f);
+    fragment("pairs, texels", "vec3 x = texture(tex, uv).rgb * 2.0 - 1.0, y = texture(tex3, uv).rgb; float l = inversesqrt(dot(x, x) + 0.1); x *= l; float e = exp2(-dot(y, y)); o = vec4(mix(y, x, e), max(dot(x, y), 0.0));", 1e-2f);
+    // Filters with 16 bits whose result goes on with 32 bits
+    fragment("filter, mean and power", "vec3 c = (texture(tex, uv + 0.1).rgb + texture(tex, uv - 0.1).rgb) * 0.5; o = vec4(pow(c + 0.1, vec3(1.5)), dot(c, vec3(0.3, 0.6, 0.1)));", 5e-3f);
+    fragment("filter, weights and first texel", "vec3 c = texture(tex, uv).rgb * 0.4 + texture(tex, uv + u.xy * 0.1).rgb * 0.3 + texture(tex, uv - u.xy * 0.1).rgb * 0.3; o = vec4(c * a.xyz + b.xyz, c.x);", 5e-3f);
+    fragment("filter, first texel used twice", "vec4 t = texture(tex, uv); vec3 c = t.rgb * 0.4 + texture(tex, uv + 0.2).rgb * 0.6; o = vec4(c * a.xyz, t.a * a.w);", 5e-3f);
+    fragment("filter, two first texels", "vec3 c = texture(tex3, uv).rgb, d1 = texture(tex, uv).rgb * 0.5 + texture(tex, uv + 0.1).rgb * 0.5; o = vec4((c + d1 * 0.6) * u.w, 1.0); o = o * o;", 5e-3f);
+    fragment("filter, two steps", "vec3 x = 0.5 * (texture(tex, uv - 0.1).rgb + texture(tex, uv + 0.1).rgb), y = x * 0.5 + 0.25 * (texture(tex, uv - 0.3).rgb + texture(tex, uv + 0.3).rgb); float l = dot(y, vec3(0.3, 0.6, 0.1)); o = vec4(l < a.x || l > b.x ? x : y, 1.0);", 5e-3f);
+    fragment("filter, four components", "vec4 c = (texture(tex, uv + 0.1) + texture(tex3, uv)) * 0.5; o = normalize(c + 0.1) + c.wzyx * a;", 5e-3f);
+    fragment("filter, offsets with signs", "vec2 p = u.xy * 0.1; vec3 c = texture(tex, uv + vec2(p.x, -p.y)).rgb * 0.25 + texture(tex, uv + vec2(-p.x, p.y)).rgb * 0.25 + texture(tex, uv + vec2(p.x, 0.0)).rgb * 0.25; o = vec4(sqrt(c), 1.0);", 5e-3f);
+    fragment("filter in a loop", "vec3 c = vec3(0); for (int n = 0; n < 5; ++n) c += texture(tex, uv + vec2(float(n) * 0.05, 0.0)).rgb * 0.2; o = vec4(c * c, 1.0);", 5e-3f);
+    fragment("filter and discard", "vec3 c = texture(tex, uv).rgb * 0.5 + texture(tex, uv + 0.1).rgb * 0.5; if (a.x < 0.0) discard; o = vec4(c * b.xyz, dot(c, c));", 5e-3f);
+    fragment("the same numbers, loaded once", "const vec3 k1 = vec3(0.3, 0.59, 0.11); float p1 = dot(texture(tex, uv).rgb, k1), p2 = dot(texture(tex, uv + 0.1).rgb, k1), p3 = dot(texture(tex, uv - 0.1).rgb, k1), p4 = dot(a.xyz, k1); o = vec4(min(p1, p2), max(p2, p3), p4 - p1, p1 + p2 + p3);", 5e-3f);
+    // The larger one of a number and 0 is also tested
+    fragment("maximum and test", "float x = max(dot(a, b), 0.0); vec4 c = vec4(x); if (x != 0.0) c += pow(x, 0.5) * u; float y = max(a.y, 0.0); if (y > 0.0) c.xy += b.zw; o = c;", 5e-3f);
+    fragment("maximum and test, read before", "float x = max(0.0, a.x + b.y); vec3 c = u.xyz * x; vec3 q1 = w.xyz * x + b.xyz; if (x == 0.0) c += q1; else c -= q1.yzx * x; o = vec4(c, x);", 5e-3f);
+    fragment("maximum and test, both words", "vec2 x = max(a.xy + b.zw, 0.0); vec4 c = b; if (x.x > 0.0) c = c * a.y + x.y; if (x.y > 0.0) c = c.wzyx - x.x; o = c + x.xyxy;", 5e-3f);
+    // Common factors, with all signs
+    fragment("factors, falling light", "float d1 = length(a.xyz) + 0.2; float t = 1.0 / (abs(u.x) + abs(u.y) * d1 + abs(u.z) * d1 * d1 + 0.5); o = vec4(b.xyz * t, t * t);", 5e-3f);
+    fragment("factors, signs", "float x = a.x, y = b.x; float p1 = u.x - u.y * x - u.z * x * x, p2 = -(u.x * y) - u.w * y * x, p3 = y * a.y - y * a.z * u.y + y * a.w, p4 = -(x * u.x) - x * u.y; o = vec4(p1, p2, p3, p4);", 5e-3f);
+    fragment("factors, vectors", "vec4 c = a * u.x * b.x - a * b.y + w * a; vec4 e1 = b * b.x * u + b * w - u; o = c * e1.x - c * e1;", 2e-2f);
+    // Values that go different ways and come together again
+    fragment("ways, old value needed later", "vec4 c = a * u; vec4 old = c; if (a.x > 0.0) { c = c + b; if (b.y > 0.0) c = c * old.wzyx + old; else c -= old; } else c = old.yxwz * b; o = c + old;", 5e-3f);
+    fragment("ways, two sums", "vec3 p1 = vec3(0), p2 = vec3(0); if (a.x > 0.0) { p1 += u.xyz; if (b.x > 0.0) p2 += w.xyz * b.x; } else { p1 += u.zyx * a.y; if (b.y > 0.0) p2 += w.zyx * b.y; } if (a.y > 0.0) { p1 += u.xyz * b.z; if (b.z > 0.0) p2 += p1 * b.z; } else if (b.w > 0.0) p2 -= p1; o = vec4(p1 + p2, p1.x);", 5e-3f);
+    fragment("ways, exchange", "vec2 x = a.xy, y = b.xy; if (a.z > 0.0) { vec2 t = x; x = y; y = t; } if (b.z > 0.0) { vec2 t = x + y; x = y; y = t; } o = vec4(x, y);");
+    fragment("ways in a loop", "vec4 c = a, d1 = b; for (int n = 0; n < i.x; ++n) { vec4 t = c; if (c.x > d1.x) { c = d1 * 0.5; d1 = t; } else c += u * 0.25; if (d1.y > 0.5) d1 = c.wzyx - t; } o = c - d1;", 1e-2f);
+    // Typical steps of games: a texture from three sides, fog along the view
+    fragment("game, three sides", "vec3 n1 = normalize(a.xyz + vec3(0.1, 0.2, 2.0)); vec3 k = pow(abs(n1), vec3(4.0)); k = k / (k.x + k.y + k.z); vec3 p = b.xyz * u.x; vec3 c = texture(tex, p.yz).rgb * k.x + texture(tex3, p.zx).rgb * k.y + texture(tex, p.xy).rgb * k.z; vec4 q = vec4(n1, 1.0); vec3 l = vec3(dot(block.list[0], q), dot(block.list[1], q), dot(block.list[2], q)) + w.xyz * (n1.x * n1.y); o = vec4(c * (l + u.xyz * clamp(dot(n1, normalize(vec3(0.3, 0.6, 0.8))), 0.0, 1.0)), 1.0);", 1e-2f);
+    fragment("game, fog", "vec3 d1 = normalize(a.xyz + vec3(0.0, 0.1, 2.0)); vec3 p = vec3(0.0, 1.0, -4.0) + b.xyz; float t = 1.0; vec3 c = vec3(0.0); for (int n = 0; n < 5; ++n) { p += d1 * 0.8; float e = exp(-abs(p.y) * 0.7) * 0.15 + 0.02 * sin(p.x * 2.0 + p.z); float k = exp(-e * 0.8); c += t * (1.0 - k) * u.xyz * (0.5 + 0.5 * dot(d1, vec3(0.3, 0.6, 0.8))); t *= k; } o = vec4(texture(tex, uv).rgb * t + c, 1.0);", 1e-2f);
+    // Many more of them, made up
+    for (unsigned seed = 1; seed <= 24; ++seed) {
+        unsigned state = seed * 2654435761u;
+        auto pick = [&](unsigned n) { state = state * 1664525u + 1013904223u; return (state >> 16) % n; };
+        auto value = [&]() { static const char* const v[] = {"x", "y", "z", "x", "y", "z", "a", "b", "u", "w"}; return std::string(v[pick(10)]); };
+        std::function<std::string(int)> body = [&](int depth) {
+            std::string r;
+            for (unsigned k = 0, n = 1 + pick(3); k < n; ++k) {
+                const std::string to(1, "xyz"[pick(3)]);
+                const std::string lane = std::string(".") + "xyzw"[pick(4)];
+                if (depth < 3 && pick(5) < 3) {
+                    r += "if (" + value() + lane + (pick(2) ? " > " : " < ") + "0.1) { " + body(depth + 1) + "} ";
+                    if (pick(2)) r += "else { " + body(depth + 1) + "} ";
+                } else switch (pick(5)) {
+                    case 0: r += to + " = " + value() + "; "; break;
+                    case 1: r += to + " += " + value() + " * 0.5; "; break;
+                    case 2: r += to + " = " + value() + " * 0.5 - " + value() + ".wzyx * 0.25; "; break;
+                    case 3: r += to + " = vec4(max(" + value() + lane + ", 0.0)) + " + value() + " * 0.5; "; break;
+                    default: r += to + ".xz = " + value() + ".yw * 0.5 + " + value() + ".xy * 0.25; "; break;
+                }
+            }
+            return r;
+        };
+        std::string code = "vec4 x = a, y = b, z = a * b; ";
+        for (int k = 0; k < 3; ++k) code += body(0);
+        fragment("ways, made up " + std::to_string(seed), code + "o = x * 0.5 + y.yzwx * 0.25 - z;", 1e-2f);
+    }
+    fragment("pairs, the same factor in both programs", "float x = dot(vec4(u.xyz, 1.0), u), y = dot(vec4(a.xyz, 1.0), u); o = vec4(b.xyz * y + b.zxy * a.x, y + x) * 0.1;", 5e-3f);
+    // Sums, products, roots and powers side by side, so that many kinds of pairs come up
+    for (unsigned seed = 1; seed <= 60; ++seed) {
+        unsigned state = seed * 2246822519u;
+        auto pick = [&](unsigned n) { state = state * 1664525u + 1013904223u; return (state >> 16) % n; };
+        std::vector<std::string> v{"a.xyz", "b.xyz", "u.xyz", "w.xyz", "a.zxy", "b.yzx"}, f{"a.w", "b.w", "u.x", "w.y"};
+        auto vec = [&]() { return v[v.size() > 8 && pick(3) ? v.size() - 1 - pick(4) : pick(unsigned(v.size()))]; };
+        auto num = [&]() { return f[f.size() > 6 && pick(3) ? f.size() - 1 - pick(3) : pick(unsigned(f.size()))]; };
+        std::string code;
+        for (unsigned k = 0; k < 14; ++k) {
+            const std::string n = std::to_string(k);
+            std::string e;
+            if (pick(2)) {
+                switch (pick(8)) {
+                    case 0: e = vec() + " * " + num() + " + " + vec(); break;
+                    case 1: e = vec() + " * " + vec() + " - " + vec(); break;
+                    case 2: e = vec() + " * " + num(); break;
+                    case 3: e = vec() + " + " + vec(); break;
+                    case 4: e = vec() + " - 2.0 * dot(" + vec() + ", " + vec() + ") * " + vec(); break;
+                    case 5: e = "mix(" + vec() + ", " + vec() + ", " + num() + ")"; break;
+                    case 6: e = "abs(" + vec() + ") * 0.5"; break;
+                    default: e = "cross(" + vec() + ", " + vec() + ")"; break;
+                }
+                code += "vec3 p" + n + " = clamp(" + e + ", -2.0, 2.0); ";
+                v.push_back("p" + n);
+            } else {
+                switch (pick(9)) {
+                    case 0: e = "dot(" + vec() + ", " + vec() + ")"; break;
+                    case 1: e = "inversesqrt(dot(" + (e = vec()) + ", " + e + ") + 0.2)"; break;
+                    case 2: e = "exp2(" + num() + " * 0.5 - 0.3)"; break;
+                    case 3: e = "log2(abs(" + num() + ") + 0.5)"; break;
+                    case 4: e = "1.0 / (abs(" + num() + ") + 0.4)"; break;
+                    case 5: e = num() + " * " + num() + " + " + num(); break;
+                    case 6: e = "dot(vec4(" + vec() + ", 1.0), " + (pick(2) ? "u" : "a") + ")"; break;
+                    case 7: e = num() + " * " + num(); break;
+                    default: e = num() + " - " + num(); break;
+                }
+                code += "float q" + n + " = " + (pick(3) ? "" : "0.5 * ") + "(" + e + "); ";
+                if (pick(2)) code += "q" + n + " = clamp(q" + n + ", -2.0, 2.0); ";
+                f.push_back("q" + n);
+            }
+        }
+        fragment("pairs, made up " + std::to_string(seed), code + "o = vec4(" + v.back() + " * " + f.back() + " + " + v[v.size() - 2] + " * " + f[f.size() - 2] + ", " + f.back() + " + " + f[f.size() - 3] + ") * 0.1;", 1e-2f);
+    }
+}
     group = "vertex programs";
     {
     const std::string rest = " o = a; q = b; t = uv;";
     vertex("transform", "gl_Position = m * a;" + rest);
     vertex("transform with 1", "gl_Position = m * vec4(b, 1.0);" + rest);
     vertex("skinning", "gl_Position = bones[e.x & 3] * a * uv.x + bones[e.y & 3] * a * uv.y; o = color[e.z & 3]; q = mat3(bones[1]) * b; t = uv;");
+    vertex("skinning, rows", "int k = (e.x & 1) * 3, l = (e.y & 1) * 3; vec4 r0 = color[k] * uv.x + color[l] * uv.y, r1 = bones[k][1] * uv.x + bones[l][2] * uv.y; gl_Position = vec4(dot(r0, a), dot(r1, a), 0.0, 1.0); o = r0; q = r1.xyz; t = uv;");
+    vertex("skinning, numbers", "int k = int(min(abs(a.x) * 1.9, 1.0)), l = int(min(abs(a.y) * 2.7, 2.0)); vec4 r0 = color[k] * uv.x + color[k + 1] * uv.y, r1 = color[l + 1]; gl_Position = r0 * a; o = r0; q = r1.xyz; t = vec2(dot(r0, r1), 1.0);");
     vertex("lighting", "gl_Position = m * a; vec3 l = normalize(n * b); o = u * max(dot(l, vec3(0.0, 0.6, 0.8)), 0.1); q = l; t = uv * 2.0 - 1.0;");
     vertex("built-in inputs", "gl_Position = vec4(gl_VertexIndex, gl_InstanceIndex, float(gl_VertexIndex) * 0.5, 1.0); o = a; q = b; t = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);");
     vertex("point size and clip distance", "gl_Position = a; gl_PointSize = 4.0 * s; gl_ClipDistance[0] = dot(a, u); gl_ClipDistance[1] = b.x;" + rest);

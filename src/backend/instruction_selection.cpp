@@ -31,6 +31,7 @@ usse::Instruction Emitter::make(Opcode o) const {
 void Emitter::emit(usse::Instruction i) {
     i.secondary = secondary;
     i.helpers = helpers && !secondary;
+    i.group = group;
     // What does i0 hold afterwards?
     if (i.op != Opcode::LoadInternal && !held.empty()) {
         const usse::Effects e = usse::effects(i);
@@ -156,16 +157,50 @@ bool Emitter::pair(const Src* in, int count, Pair& p, bool signs) {
         p = {{Bank::Secondary, data.base + data.pairs[key]}, Lanes::XY, false, false};
         return true;
     }
-    if (count == 2 && in[0].constant != in[1].constant) return false;
+    if (count == 2 && in[0].constant != in[1].constant) return uniform_pair(in, p);
     for (int k = 0; k < count; ++k) s[k] = place(in[k], -1, signs);
     p.r = {s[0].r.bank, s[0].r.n & ~1};
     p.neg = s[0].neg;
     p.abs = s[0].abs;
     const int a = s[0].r.n & 1;
     if (count == 1) { p.lanes = a ? Lanes::YY : Lanes::XX; return true; }
-    if (s[1].r.bank != s[0].r.bank || (s[1].r.n & ~1) != p.r.n || s[0].neg != s[1].neg || s[0].abs != s[1].abs) return false;
+    if (s[1].r.bank != s[0].r.bank || (s[1].r.n & ~1) != p.r.n || s[0].neg != s[1].neg || s[0].abs != s[1].abs) return uniform_pair(in, p);
     const int b = s[1].r.n & 1;
     p.lanes = a == b ? (a ? Lanes::YY : Lanes::XX) : a ? Lanes::YX : Lanes::XY;
+    return true;
+}
+
+// Two uniforms or numbers that do not lie side by side, or with different signs:
+// the secondary program puts them together.
+bool Emitter::uniform_pair(const Src* in, Pair& p) {
+    if (!uniform_code || secondary) return false;
+    std::array<uint64_t, 2> key;
+    for (int k = 0; k < 2; ++k) {
+        if (!in[k].constant && in[k].r.bank != Bank::Secondary) return false;
+        key[size_t(k)] = in[k].constant ? uint64_t(1) << 40 | in[k].bits : uint64_t(in[k].r.n) << 2 | uint64_t(in[k].neg) << 1 | uint64_t(in[k].abs);
+    }
+    auto known = uniform_pairs.find(key);
+    if (known == uniform_pairs.end()) {
+        const Reg r = file.take(Bank::Secondary, 2, 0);
+        if (!r.valid()) return false;
+        file.reserve(r.bank, r.n, 2);
+        std::vector<usse::Instruction>* const before = code;
+        const Regs mine = std::move(taken), inner = std::move(held); // the other program has internal registers of its own
+        held.clear();
+        taken.clear();
+        code = uniform_code;
+        secondary = true;
+        const Regs d{r, {r.bank, r.n + 1}};
+        move(d, {in[0], in[1]});
+        release_scratch();
+        secondary = false;
+        code = before;
+        taken = mine;
+        held.clear();
+        if (std::find(inner.begin(), inner.end(), d[0]) == inner.end() && std::find(inner.begin(), inner.end(), d[1]) == inner.end()) held = inner;
+        known = uniform_pairs.emplace(key, r).first;
+    }
+    p = {known->second, Lanes::XY, false, false};
     return true;
 }
 
@@ -186,6 +221,7 @@ static Operand operand(Reg r, Lanes l, bool neg, bool abs) { return {r, l, neg, 
 
 Vec Emitter::alu(Opcode op, const Vec& a, const Vec& b, const Regs* to) {
     const Regs d = target(to, a.size());
+    ++group;
     lanes(d, [&](Reg r, int mask, size_t k, int count) {
         Pair x, y;
         if (!pair(&a[k], count, x, true) || !pair(&b[k], count, y, true)) return false;
@@ -216,6 +252,7 @@ Vec Emitter::alu(Opcode op, const Vec& a, const Vec& b, const Regs* to) {
 
 Vec Emitter::mad(const Vec& a, const Vec& b, const Vec& c, const Regs* to) {
     const Regs d = target(to, a.size());
+    ++group;
     lanes(d, [&](Reg r, int mask, size_t k, int count) {
         Pair x, y, z;
         if (!pair(&a[k], count, x, true) || !pair(&b[k], count, y, true) || !pair(&c[k], count, z, true)) return false;
@@ -725,6 +762,30 @@ Src Emitter::unpack(const Src& s, Part p, int part, const Reg* to) {
     i.imm = part;
     emit(i);
     return Src::reg(d);
+}
+void Emitter::unpack_pair(Reg d, Reg s) {
+    usse::Instruction i = make(Opcode::Unpack);
+    i.d = d;
+    i.s[0].r = s;
+    i.part = Part::F16;
+    i.mask = 3;
+    emit(i);
+}
+void Emitter::half_step(Opcode op, Reg d, Reg a, float k, Reg b) {
+    usse::Instruction i = make(op);
+    i.d = d;
+    i.wide = 1;
+    i.half = true;
+    i.mask = 15;
+    i.s[0].r = a;
+    if (op != Opcode::Add) {
+        const uint32_t h = half_bits(k);
+        const Reg w = literal(h | h << 16);
+        i.s[1].r = {w.bank, w.n & ~1};
+        for (uint8_t& p : i.s[1].pick) p = uint8_t(2 * (w.n & 1));
+    }
+    if (op != Opcode::Mul) i.s[op == Opcode::Add ? 1 : 2].r = b;
+    emit(i);
 }
 void Emitter::pack(Reg d, const Src& s, Part p, int part) {
     Src x = s.constant ? place(s, -1, false) : s;

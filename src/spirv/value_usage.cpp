@@ -222,6 +222,7 @@ void Usage::fuse() {
                         const Instruction* d = map.definition(x.id);
                         if ((d->op != spv::OpFMul && d->op != spv::OpVectorTimesScalar) || block_of.at(d) != block_of.at(&i)) continue;
                         if (m.has(x.id, spv::DecorationNoContraction)) continue;
+                        if (uniform.count(d) && !uniform.count(&i)) continue; // better calculated once
                         // The same word must not be the other operand or belong to another lane.
                         int count = 0;
                         for (int q = 0; q < n; ++q) if (needed(i.id, q)) for (int o = 0; o < 2; ++o) { const Word y = map.of(i.ops[size_t(o)]).at(size_t(q)); count += y.kind == Word::Value && y.id == x.id && y.index == x.index; }
@@ -286,9 +287,27 @@ void Usage::fuse_scaled_sums() {
     demand();
 }
 
+bool Usage::enters(int block, Id id, int w) const {
+    const int s = slot(id, w);
+    return s >= 0 && live_in[size_t(block)][size_t(s)];
+}
+bool Usage::used_from(int block, int position, Id id, int w) const {
+    const int s = slot(id, w);
+    if (s < 0) return false;
+    if (live_out[size_t(block)][size_t(s)]) return true;
+    for (int at : reads[size_t(s)]) if (at >= position && at <= end(block)) return true;
+    return false;
+}
+int Usage::home(Id id) const {
+    const Instruction* d = map.definition(id);
+    const auto b = d ? block_of.find(d) : block_of.end();
+    return b == block_of.end() ? -1 : b->second;
+}
+
 void Usage::find_ranges(const std::set<const Instruction*>& skip) {
     const size_t n = need.size(), blocks = f.blocks.size();
     ranges.assign(n, {});
+    reads.assign(n, {});
     std::vector<std::vector<char>> in(blocks, std::vector<char>(n)), generated = in, defined = in;
     live_out = in;
     auto extend = [&](size_t s, int at) {
@@ -333,6 +352,7 @@ void Usage::find_ranges(const std::set<const Instruction*>& skip) {
                     if (s < 0) continue;
                     if (variable(x.id)) { accesses.push_back({size_t(s), here}); continue; }
                     extend(size_t(s), here);
+                    reads[size_t(s)].push_back(here);
                     if (!defined[b][size_t(s)]) generated[b][size_t(s)] = 1;
                 }
             }
@@ -377,6 +397,7 @@ void Usage::find_ranges(const std::set<const Instruction*>& skip) {
             if (in[b][k]) extend(k, begins[b]);
             if (live_out[b][k]) extend(k, end(int(b)));
         }
+    live_in = in;
     // Variables live from their first to their last access, and through every
     // loop that contains one of them.
     const std::vector<spirv::Loop> loops = spirv::loops(f);

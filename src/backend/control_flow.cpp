@@ -34,6 +34,54 @@ std::vector<std::pair<Reg, Src>> Generator::moves(int from, int to) {
     return r;
 }
 
+// Whether word w of a result, calculated in block `home`, may have the register r
+// while other values have it, too: none of them is needed where the new one lives.
+bool Generator::may_share(Reg r, const Instruction& i, int w, int home) const {
+    const bool phi = i.op == spv::OpPhi;
+    int known = position + 1;
+    for (const auto& [key, place] : places) {
+        const auto [id, word] = key;
+        if (place != r || (id == i.id && word == w)) continue;
+        const Instruction* d = map.definition(id);
+        if (!d || d->op == spv::OpVariable) return false;
+        known = std::max(known, use.range(id, word).last);
+        const int from = use.home(id);
+        if (phi ? use.enters(home, id, word) || from == home : use.used_from(home, position, id, word) || (from == home && use.range(id, word).first >= position)) return false;
+        for (int b = 0; b < int(f.blocks.size()); ++b)
+            if (b != home && use.enters(b, i.id, w) && (use.enters(b, id, word) || from == b)) return false;
+        if (phi && use.enters(home, i.id, w)) return false; // a loop
+    }
+    // Nobody else may hold it.
+    return e.file.end_of(r) >= position && e.file.end_of(r) <= known;
+}
+
+// A result that goes on to a phi is calculated in its registers, if they are free here.
+bool Generator::into_phi(const Instruction& i, const std::vector<int>& lanes, Regs& r) {
+    if (!options.optimize || e.secondary || i.op == spv::OpPhi || !i.id) return false;
+    Regs found;
+    for (int w : lanes) {
+        Reg x;
+        for (const Instruction* o : use.users(i.id, w)) {
+            if (o->op != spv::OpPhi || x.valid()) continue;
+            for (int l : needed_lanes(*o))
+                for (size_t k = 0; k < o->ops.size() && !x.valid(); k += 2) {
+                    const auto p = places.find({o->id, l});
+                    if (map.of(o->ops[k]).at(size_t(l)) == Word::value(i.id, w) && p != places.end()) x = p->second;
+                }
+        }
+        if (!x.valid() || (x.bank != Bank::Temp && x.bank != Bank::Primary) || std::find(found.begin(), found.end(), x) != found.end()) return false;
+        if (lanes.size() > 1 && ((x.n ^ w) & 1)) return false;
+        if (!may_share(x, i, w, block)) return false;
+        found.push_back(x);
+    }
+    for (size_t k = 0; k < lanes.size(); ++k) {
+        places[{i.id, lanes[k]}] = found[k];
+        e.file.extend(found[k], use.range(i.id, lanes[k]).last);
+    }
+    r = found;
+    return !found.empty();
+}
+
 // Phi results get their registers at the end of the first block in front of
 // them, if possible those of a value that ends there.
 void Generator::allocate_phis() {
@@ -59,7 +107,7 @@ void Generator::allocate_phis() {
                             const auto p = places.find({o.id, l});
                             if (v == Word::value(i.id, w) && p != places.end()) x = p->second;
                         }
-                    if (target < 0 || in_loop(target) != in_loop(b) || !x.valid() || std::find(later.begin(), later.end(), x) != later.end()) break;
+                    if (target < 0 || in_loop(target) != in_loop(b) || !x.valid() || !may_share(x, i, w, b) || std::find(later.begin(), later.end(), x) != later.end()) break;
                     later.push_back(x);
                 }
                 if (later.size() == lanes.size()) {
@@ -78,6 +126,18 @@ void Generator::allocate_phis() {
                 take = p != places.end() && (p->second.bank == Bank::Temp || p->second.bank == Bank::Primary) && e.file.end_of(p->second) == position
                     && std::find(r.begin(), r.end(), p->second) == r.end();
                 if (take) r.push_back(p->second);
+            }
+            // Or those of a value that is needed for longer, but not together with the result
+            for (size_t o = 0; o < i.ops.size() && !take && options.optimize; o += 2) {
+                r.clear();
+                take = true;
+                for (int w : lanes) {
+                    const Word& x = map.of(i.ops[o])[size_t(w)];
+                    const auto p = x.kind == Word::Value && !x.neg && !x.abs ? places.find({x.id, x.index}) : places.end();
+                    take = take && p != places.end() && (p->second.bank == Bank::Temp || p->second.bank == Bank::Primary) && std::find(r.begin(), r.end(), p->second) == r.end() && may_share(p->second, i, w, b);
+                    if (!take) break;
+                    r.push_back(p->second);
+                }
             }
             // The register must be free for as long as the phi result lives.
             if (!take) { allocate(i, lanes); continue; }

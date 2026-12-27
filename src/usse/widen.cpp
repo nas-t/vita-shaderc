@@ -15,11 +15,24 @@
 
 #include "vita_shaderc/usse/encoder.hpp"
 #include "vita_shaderc/usse/peephole.hpp"
+#include "vita_shaderc/usse/scheduler.hpp"
 
 namespace vsc::usse {
 namespace {
 
-using Units = std::set<int>;
+// A sorted list of units that also answers quickly whether it has one
+class Units {
+public:
+    size_t count(int u) const { return has.test(size_t(u)); }
+    void insert(int u) { if (!count(u)) { has.set(size_t(u)); list.insert(std::lower_bound(list.begin(), list.end(), u), u); } }
+    template <class I> void insert(I from, I to) { for (; from != to; ++from) insert(*from); }
+    void erase(int u) { if (count(u)) { has.reset(size_t(u)); list.erase(std::lower_bound(list.begin(), list.end(), u)); } }
+    std::vector<int>::const_iterator begin() const { return list.begin(); }
+    std::vector<int>::const_iterator end() const { return list.end(); }
+private:
+    Live has;
+    std::vector<int> list;
+};
 
 struct Quad {
     Reg lane[4];
@@ -50,9 +63,19 @@ bool widenable(const Instruction& i) {
     return true;
 }
 int lanes_of(const Instruction& i) { return i.mask == 3 ? 2 : 1; }
+std::map<int, int> group_sizes(const std::vector<Instruction>& c) {
+    std::map<int, int> n;
+    for (const Instruction& i : c) if (widenable(i)) n[i.group] += lanes_of(i);
+    return n;
+}
+bool together(const Instruction& a, const Instruction& b, const std::map<int, int>& sizes) {
+    return a.group == b.group || (sizes.at(a.group) < 3 && sizes.at(b.group) < 3);
+}
 
 // Splits a piece into items. Returns false if it holds something unexpected.
-bool split(const std::vector<Instruction>& c, size_t first, size_t last, std::vector<Item>& items) {
+// tags: only what came from one operation with vectors, or single numbers, goes together.
+bool split(const std::vector<Instruction>& c, size_t first, size_t last, std::vector<Item>& items, bool tags = false) {
+    const std::map<int, int> sizes = tags ? group_sizes(c) : std::map<int, int>();
     Reg content[3][4]; // of the internal registers
     for (size_t k = first; k < last;) {
         const Instruction& i = c[k];
@@ -102,7 +125,7 @@ bool split(const std::vector<Instruction>& c, size_t first, size_t last, std::ve
             Units written;
             size_t end = k;
             int lanes = 0;
-            while (end < last && widenable(c[end]) && c[end].op == i.op && c[end].helpers == i.helpers && lanes + lanes_of(c[end]) <= 4) {
+            while (end < last && widenable(c[end]) && c[end].op == i.op && c[end].helpers == i.helpers && lanes + lanes_of(c[end]) <= 4 && (!tags || together(i, c[end], sizes))) {
                 const Effects e = effects(c[end]);
                 bool fits = true;
                 for (int u : e.reads) fits = fits && !written.count(u);
@@ -153,6 +176,8 @@ size_t cost(const std::vector<Instruction>& c) {
 struct Machine {
     const std::vector<Instruction>& code;
     const std::vector<Item>& items;
+    const std::vector<std::vector<int>>& readers; // numbers of the items that read a unit
+    size_t limit; // of the cost; more is of no use
     std::vector<Instruction> out;
     struct Content { Reg lane[4]; bool dirty[4] = {}; bool minus = false; } ir[3]; // minus: holds the opposite
     size_t now = 0;
@@ -210,9 +235,14 @@ struct Machine {
     }
 
     int next_use(const Content& c) const {
-        for (size_t k = now + 1; k < items.size(); ++k)
-            for (const Reg& r : c.lane) if (r.valid() && general(r) && items[k].reads.count(unit(r))) return int(k - now);
-        return 1 << 20;
+        int best = 1 << 20;
+        for (const Reg& r : c.lane) {
+            if (!r.valid() || !general(r)) continue;
+            const std::vector<int>& l = readers[size_t(unit(r))];
+            const auto k = std::upper_bound(l.begin(), l.end(), int(now));
+            if (k != l.end()) best = std::min(best, *k - int(now));
+        }
+        return best;
     }
     // An internal register for a new value. before: the current item still reads its operands.
     int take(int keep, bool before) {
@@ -384,10 +414,25 @@ struct Machine {
         bool lost = false;
         for (int u : t.reads) lost |= internal(u);
         for (int u : t.writes) lost |= internal(u);
+        if (t.kind == Item::Scalar) {
+            // The operand may lie in an internal register.
+            Instruction i = code[t.first];
+            const Reg r = i.s[0].r;
+            for (int n = 0; n < 3 && i.s[0].r == r; ++n)
+                for (int l = 0; l < 4; ++l) if (general(r) && ir[n].lane[l].valid() && ir[n].lane[l] == r) {
+                    i.s[0].r = {Bank::Internal, n};
+                    i.s[0].pick[0] = uint8_t(l);
+                    if (ir[n].minus && !i.s[0].abs) i.s[0].neg = !i.s[0].neg;
+                    break;
+                }
+            out.push_back(i);
+            if (!t.narrow) result(t); else written();
+            return;
+        }
         if (lost) store_all(true);
         else for (int n = 0; n < 3; ++n) store(n, [&](const Reg& r) { return general(r) && t.reads.count(unit(r)) != 0; });
         for (size_t k = 0; k < t.count; ++k) out.push_back(code[t.first + k]);
-        if (t.kind == Item::Scalar && !t.narrow) result(t); else written();
+        written();
     }
     void wide(const Item& t) {
         Instruction best;
@@ -530,6 +575,7 @@ struct Machine {
             else if (t.kind == Item::Pack) pack(t);
             else if (t.kind == Item::Wide && !t.narrow) wide(t);
             else single(t);
+            failed = failed || 64 * out.size() >= limit;
         }
         if (failed || items.empty()) return;
         now = items.size() - 1;
@@ -554,7 +600,10 @@ std::vector<Instruction> rename_values(const std::vector<Instruction>& c, const 
             const Effects e = effects(r[q]);
             bool reads = false;
             for (int u : e.reads) reads |= open.count(u) != 0;
-            if (reads) {
+            if (reads && r[q].op == Opcode::Sample && r[q].dims == 2 && !r[q].predicate && r[q].s[0].r == old && open.count(unit(old)) && open.count(unit({old.bank, old.n + 1}))
+                && (!r[q].lod || r[q].s[2].r.bank != old.bank || (r[q].s[2].r.n & ~1) != old.n) && r[q].lod != 3) {
+                t[q].s[0].r = {Bank::Temp, next}; // the coordinates of a texture
+            } else if (reads) {
                 ok = widenable(r[q]);
                 for (int s = 0; s < (r[q].op == Opcode::Mad ? 3 : 2) && ok; ++s) {
                     const Reg p{r[q].s[s].r.bank, r[q].s[s].r.n & ~1};
@@ -575,7 +624,8 @@ std::vector<Instruction> rename_values(const std::vector<Instruction>& c, const 
 }
 
 // Moves instructions with the same operation side by side, where nothing in between minds.
-std::vector<Instruction> gather_alike(const std::vector<Instruction>& c, size_t first, size_t last) {
+std::vector<Instruction> gather_alike(const std::vector<Instruction>& c, size_t first, size_t last, bool tags = false) {
+    const std::map<int, int> sizes = tags ? group_sizes(c) : std::map<int, int>();
     std::vector<Instruction> r(c.begin() + long(first), c.begin() + long(last));
     auto meet = [](const std::vector<int>& a, const std::vector<int>& b) { return std::find_first_of(a.begin(), a.end(), b.begin(), b.end()) != a.end(); };
     for (size_t k = 0; k < r.size();) {
@@ -583,7 +633,7 @@ std::vector<Instruction> gather_alike(const std::vector<Instruction>& c, size_t 
         size_t end = k + 1;
         int lanes = lanes_of(r[k]);
         for (size_t q = end; q < r.size() && q < end + 16 && lanes < 4; ++q) {
-            bool fits = widenable(r[q]) && r[q].op == r[k].op && r[q].helpers == r[k].helpers && lanes + lanes_of(r[q]) <= 4;
+            bool fits = widenable(r[q]) && r[q].op == r[k].op && r[q].helpers == r[k].helpers && lanes + lanes_of(r[q]) <= 4 && (!tags || together(r[k], r[q], sizes));
             for (int s = 0; s < 3; ++s) fits = fits && r[q].s[s].neg == r[k].s[s].neg && r[q].s[s].abs == r[k].s[s].abs;
             const Effects e = effects(r[q]);
             for (size_t p = k; p < q && fits; ++p) {
@@ -741,7 +791,95 @@ void close_gaps(std::vector<Instruction>& c) {
     std::vector<int> to(used.size());
     for (size_t k = 0, n = 0; k < used.size(); ++k) { to[k] = int(n); n += size_t(used[k]); }
     auto move = [&](Reg& r) { if (r.valid() && r.bank == Bank::Temp) r.n = 2 * to[size_t(r.n) / 2] + (r.n & 1); };
-    for (Instruction& i : c) { move(i.d); for (Operand& o : i.s) move(o.r); }
+    auto each = [&](Instruction& i) { move(i.d); move(i.larger); for (Operand& o : i.s) move(o.r); };
+    for (Instruction& i : c) { each(i); for (Instruction& x : i.both) each(x); }
+}
+
+void share_places(std::vector<Instruction>& c, int primary) {
+    constexpr int temps = max_temp / 2, places = temps + max_primary / 2;
+    auto pair_of = [&](int u) {
+        if (u < max_temp) return u / 2;
+        const int p = u - unit({Bank::Primary, 0});
+        return p >= 0 && p < max_primary ? temps + p / 2 : -1;
+    };
+    std::vector<Effects> e;
+    for (const Instruction& i : c) e.push_back(effects(i));
+    const std::vector<Live> behind = liveness(c, e);
+    // Which pairs hold something at the same time? The memory unit uses registers until the next wait.
+    using Pairs = std::bitset<size_t(places)>;
+    std::vector<Pairs> meets(static_cast<size_t>(places));
+    Pairs busy, used;
+    auto together = [&](const Pairs& l) { for (size_t p = 0; p < l.size(); ++p) if (l[p]) meets[p] |= l; };
+    auto add = [&](Pairs& l, int u) { const int p = pair_of(u); if (p >= 0) l.set(size_t(p)); };
+    for (size_t k = 0; k < c.size(); ++k) {
+        Pairs l;
+        if (k == 0) {
+            for (int u = 0; u < int(Live().size()); ++u) if (behind[0].test(size_t(u)) || std::count(e[0].reads.begin(), e[0].reads.end(), u)) add(l, u);
+            together(l);
+        }
+        if (is_memory(c[k].op)) for (const std::vector<int>* w : {&e[k].reads, &e[k].writes}) for (int u : *w) add(busy, u);
+        for (int u = 0; u < int(Live().size()); ++u) if (behind[k].test(size_t(u))) add(l, u);
+        for (int u : e[k].writes) add(l, u);
+        for (const std::vector<int>* w : {&e[k].reads, &e[k].writes}) for (int u : *w) add(used, u);
+        together(l | busy);
+        if (c[k].op == Opcode::Wait) busy.reset();
+    }
+    // Pairs that one operand spans stay side by side.
+    std::vector<int> base(static_cast<size_t>(temps));
+    for (int p = 0; p < temps; ++p) base[size_t(p)] = p;
+    auto tie = [&](const Reg& r, const std::vector<int>& units, int words) {
+        if (!r.valid() || r.bank != Bank::Temp) return;
+        const int first = r.n & ~1;
+        for (int u : units) {
+            if (u < first || u >= std::min(first + words, int(max_temp))) continue;
+            const int a = base[size_t(first / 2)], b = base[size_t(u / 2)];
+            for (int& x : base) if (x == a || x == b) x = std::min(a, b);
+        }
+    };
+    for (size_t k = 0; k < c.size(); ++k) {
+        auto each = [&](const Instruction& i) {
+            tie(i.d, e[k].writes, is_memory(i.op) ? 16 : 4);
+            for (const Operand& o : i.s) tie(o.r, e[k].reads, 4);
+        };
+        each(c[k]);
+        for (const Instruction& i : c[k].both) each(i);
+    }
+    std::vector<int> to(static_cast<size_t>(temps), -1);
+    int most = 0, before = 0;
+    std::vector<Pairs> here(static_cast<size_t>(places)); // the old pairs in every new place
+    for (int p = 0; p < places; ++p) if (p >= temps) here[size_t(p)].set(size_t(p));
+    for (int p = 0; p < temps; ++p) if (used[size_t(p)]) before = p + 1;
+    std::vector<int> order;
+    auto next = [&](int u) { const int p = u < max_temp ? base[size_t(u / 2)] : -1; if (p >= 0 && !std::count(order.begin(), order.end(), p)) order.push_back(p); };
+    for (const Effects& x : e) { for (int u : x.reads) next(u); for (int u : x.writes) next(u); }
+    for (int b : order) {
+        std::vector<int> pairs;
+        for (int p = 0; p < temps; ++p) if (base[size_t(p)] == b) pairs.push_back(p);
+        const int low = pairs.front();
+        int place = -1;
+        auto fits = [&](int at, int end) {
+            for (int p : pairs) if (at + p - low >= end || (here[size_t(at + p - low)] & meets[size_t(p)]).any()) return false;
+            return true;
+        };
+        for (int at = temps; at < temps + primary / 2 && place < 0; ++at) if (fits(at, temps + primary / 2)) place = at;
+        for (int at = 0; at < temps && place < 0; ++at) if (fits(at, temps)) place = at;
+        if (place < 0) return;
+        for (int p : pairs) {
+            to[size_t(p)] = place + p - low;
+            here[size_t(place + p - low)].set(size_t(p));
+            if (place < temps) most = std::max(most, place + p - low + 1);
+        }
+    }
+    if (most >= before) return;
+    std::vector<Instruction> r = c;
+    auto move = [&](Reg& x) {
+        if (!x.valid() || x.bank != Bank::Temp) return;
+        const int p = std::max(to[size_t(x.n) / 2], 0);
+        x = p < temps ? Reg{Bank::Temp, 2 * p + (x.n & 1)} : Reg{Bank::Primary, 2 * (p - temps) + (x.n & 1)};
+    };
+    auto each = [&](Instruction& i) { move(i.d); move(i.larger); for (Operand& o : i.s) move(o.r); };
+    for (Instruction& i : r) { each(i); for (Instruction& x : i.both) each(x); }
+    if (validate(r).empty()) c = std::move(r);
 }
 
 bool early_textures(std::vector<Instruction>& c, int most_registers) {
@@ -758,11 +896,17 @@ bool early_textures(std::vector<Instruction>& c, int most_registers) {
         size_t last = first;
         while (last < c.size() && !ends_block(c[last].op)) ++last;
         std::vector<Instruction> r(c.begin() + long(first), c.begin() + long(last));
+        // Values that share a register with others would keep the textures in their places.
+        std::vector<int> live_behind;
+        for (int u = 0; u < 1024; ++u) if (behind[last - 1].test(size_t(u))) live_behind.push_back(u);
+        r = rename_values(r, live_behind, fresh);
+        for (const Instruction& i : r) for (const Reg& x : {i.d, i.s[0].r, i.s[1].r, i.s[2].r}) if (x.bank == Bank::Temp && x.valid()) fresh = std::max(fresh, (x.n & ~1) + 2);
         // Every texture gets registers of its own, and its coordinates lie in the same ones.
         for (size_t k = 0; k < r.size(); ++k) {
-            if (r[k].op != Opcode::Sample || r[k].predicate || r[k].half || r[k].gather || (r[k].d.n & 1) || fresh + 4 > most_registers) continue;
+            if (r[k].op != Opcode::Sample || r[k].predicate || r[k].gather || (r[k].d.n & 1) || fresh + 4 > most_registers) continue;
             std::vector<Instruction> t = r;
             const Reg old = r[k].d;
+            const int words = r[k].half ? 2 : 4;
             const std::vector<int> w = effects(r[k]).writes;
             std::set<int> open;
             for (int u : w) if (u < 1024) open.insert(u);
@@ -771,10 +915,10 @@ bool early_textures(std::vector<Instruction>& c, int most_registers) {
             for (size_t q = k + 1; q < r.size() && !open.empty() && ok; ++q) {
                 const Effects e = effects(r[q]);
                 bool own = false, other = false;
-                for (int u : e.reads) for (int l = 0; l < 4; ++l) if (u == unit({old.bank, old.n + l})) (open.count(u) ? own : other) = true;
+                for (int u : e.reads) for (int l = 0; l < words; ++l) if (u == unit({old.bank, old.n + l})) (open.count(u) ? own : other) = true;
                 if (own) {
                     ok = !other && !r[q].predicate;
-                    for (Operand& o : t[q].s) if (o.r.valid() && o.r.bank == old.bank && o.r.n >= old.n && o.r.n < old.n + 4) o.r = {Bank::Temp, o.r.n - old.n + fresh};
+                    for (Operand& o : t[q].s) if (o.r.valid() && o.r.bank == old.bank && o.r.n >= old.n && o.r.n < old.n + words) o.r = {Bank::Temp, o.r.n - old.n + fresh};
                 }
                 for (int u : e.writes) open.erase(u);
             }
@@ -849,11 +993,12 @@ void widen(std::vector<Instruction>& c) {
         std::vector<int> live_behind;
         for (int u = 0; u < 1024; ++u) if (behind[last - 1].test(size_t(u))) live_behind.push_back(u);
         const std::vector<Instruction> renamed = rename_values(best, live_behind, fresh);
-        const std::vector<Instruction> orders[3] = {best, gather_alike(best, 0, best.size()), gather_alike(renamed, 0, renamed.size())};
+        const std::vector<Instruction> orders[6] = {best, gather_alike(best, 0, best.size()), gather_alike(renamed, 0, renamed.size()),
+                                                    best, gather_alike(best, 0, best.size(), true), gather_alike(renamed, 0, renamed.size(), true)};
         size_t shortest = cost(best);
         for (const std::vector<Instruction>& order : orders) {
             std::vector<Item> items;
-            if (!split(order, 0, order.size(), items) || items.empty()) continue;
+            if (!split(order, 0, order.size(), items, &order >= orders + 3) || items.empty()) continue;
             Units live;
             live.insert(live_behind.begin(), live_behind.end());
             std::vector<size_t> groups, small;
@@ -866,15 +1011,19 @@ void widen(std::vector<Instruction>& c) {
             if (groups.empty()) continue;
             const size_t large = groups.size();
             groups.insert(groups.end(), small.begin(), small.end());
+            std::vector<std::vector<int>> readers(2056);
+            for (size_t k = 0; k < items.size(); ++k) for (int u : items[k].reads) readers[size_t(u)].push_back(int(k));
+            // Steps on the way may still be longer than the best version of all.
+            size_t current = size_t(1) << 40;
             auto attempt = [&]() {
                 bool better = false;
                 for (bool flips : {false, true}) {
-                    Machine m{order, items, {}, {}, 0, false, flips};
+                    Machine m{order, items, readers, current, {}, {}, 0, false, flips};
                     m.run();
-                    if (m.failed || cost(m.out) >= shortest) continue;
-                    shortest = cost(m.out);
-                    best = m.out;
+                    if (m.failed || cost(m.out) >= current) continue;
+                    current = cost(m.out);
                     better = true;
+                    if (current < shortest) { shortest = current; best = m.out; }
                 }
                 return better;
             };

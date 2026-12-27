@@ -75,21 +75,21 @@ uint64_t encode_wide(const Instruction& i, uint64_t common) {
     const Operand &a = i.s[0], &b = i.s[1], &c = i.s[2];
     const bool mad = i.op == Opcode::Mad;
     if (i.predicate || i.secondary || i.op > Opcode::Max || i.op == Opcode::Dsx || i.op == Opcode::Dsy) throw Error("internal error: wide instruction");
-    if (i.half ? i.mask != 15 || i.wide != 1 || (i.op != Opcode::Mad && i.op != Opcode::Mul && i.op != Opcode::Add) || i.d.bank == Bank::Internal : i.d.bank != Bank::Internal && (mad || i.mask > 3)) throw Error("internal error: result of a wide instruction");
+    if (i.half ? (i.mask != 15 && i.mask != 7) || i.wide != 1 || i.op == Opcode::Frc || i.d.bank == Bank::Internal : i.d.bank != Bank::Internal && (mad || i.mask > 3)) throw Error("internal error: result of a wide instruction");
     uint64_t code[3] = {};
     const int lanes = i.mask >= 8 ? 4 : i.mask >= 4 ? 3 : i.mask >= 2 ? 2 : 1;
     for (int s = 0; s < (mad ? 3 : 2); ++s) {
         // With 16 bits a pair has all four numbers.
-        if (i.half ? i.s[s].r.bank == Bank::Internal || choice(i.op, i.wide, s, i.s[s], lanes) < 0 || ((mad ? !s : s) && i.s[s].neg) || (mad && !s && i.s[s].r.bank != Bank::Temp && i.s[s].r.bank != Bank::Primary)
+        if (i.half ? choice(i.op, i.wide, s, i.s[s], lanes) < 0 || ((mad ? !s : s) && i.s[s].neg) || (mad && !s && i.s[s].r.bank != Bank::Temp && i.s[s].r.bank != Bank::Primary && i.s[s].r.bank != Bank::Internal)
                    : !wide_operand(i.op, i.wide, s, i.s[s], lanes)) throw Error("internal error: operand of a wide instruction");
         code[s] = uint64_t(choice(i.op, i.wide, s, i.s[s], lanes));
     }
     auto s1 = [](const Reg& r) { return source_bank(r, false, 30, 49); };
     auto s2 = [](const Reg& r) { return source_bank(r, false, 28, 48); };
     common |= field(i.mask, 39) | dest_bank(i.d) | field(pair6(i.d), 22);
-    if (i.wide == 2)
-        return common | top(3) | bit(53) | field(lanes == 4, 52) | field(3, 47) | field(a.abs, 46) | field(b.neg, 38) | field(b.abs, 37) | field(c.neg, 36) | field(c.abs, 35)
-            | field(uint64_t(a.r.n), 28) | field(code[0], 18) | field(code[2], 14) | field(uint64_t(c.r.n), 12) | field(a.neg, 11) | field(code[1], 6) | pair6(b.r) | s1(b.r);
+    if (i.wide == 2) // Measured: only the second factor can have the sign.
+        return common | top(3) | bit(53) | field(lanes == 4, 52) | field(3, 47) | field(a.abs, 46) | field(a.neg != b.neg, 38) | field(b.abs, 37) | field(c.neg, 36) | field(c.abs, 35)
+            | field(uint64_t(a.r.n), 28) | field(code[0], 18) | field(code[2], 14) | field(uint64_t(c.r.n), 12) | field(code[1], 6) | pair6(b.r) | s1(b.r);
     if (mad)
         return common | field(i.half, 58) | field(code[0] >> 2, 53) | field(a.abs, 50) | field(code[2], 45) | field(code[1] >> 2, 44) | field(modifiers(b), 37) | field(modifiers(c), 35)
             | field(code[1] & 3, 20) | field(code[0] & 3, 18) | field(pair6(a.r), 12) | field(pair6(b.r), 6) | pair6(c.r) | field(first_bank(a.r), 34) | s1(b.r) | s2(c.r);
@@ -125,6 +125,11 @@ uint64_t encode(const Instruction& i, int offset) {
         return uint64_t(i.predicate);
     };
     uint64_t w = 0;
+    if (i.op == Opcode::Dual) { // has no mark against a change of the thread, and needs none
+        int extra;
+        if (i.both.size() != 2 || !encode_dual(i.both[0], i.both[1], w, extra)) throw Error("internal error: a joint instruction does not fit");
+        return w | skip;
+    }
     if (i.wide) return encode_wide(i, skip) | (i.no_switch ? bit(43) : 0);
     switch (i.op) {
     case Opcode::Mad:
@@ -164,7 +169,7 @@ uint64_t encode(const Instruction& i, int offset) {
         break;
     }
     case Opcode::Rcp: case Opcode::Rsq: case Opcode::Log: case Opcode::Exp:
-        w = top(6) | skip | pred | field(uint64_t(i.op) - uint64_t(Opcode::Rcp), 41) | field(modifiers(a), 37) | field(uint64_t(a.r.n & 1), 35) | dest_bank(i.d)
+        w = top(6) | skip | pred | field(uint64_t(i.op) - uint64_t(Opcode::Rcp), 41) | field(modifiers(a), 37) | field(uint64_t(a.r.bank == Bank::Internal ? a.pick[0] : a.r.n & 1), 35) | dest_bank(i.d)
             | field(pair7(i.d), 21) | field(pair7(a.r), 7) | uint64_t(i.d.bank != Bank::Internal && i.d.n & 1 ? 2 : 1) | s1(a.r);
         break;
     case Opcode::And: case Opcode::Or: case Opcode::Xor: case Opcode::Shl: case Opcode::Shr: case Opcode::Asr: {
@@ -192,6 +197,10 @@ uint64_t encode(const Instruction& i, int offset) {
         if (i.part == Part::F16) k += 2 * (a.r.n & 1);
         else w |= field(uint64_t(a.r.n & 1), 7);
         w |= uint64_t(k & 1) | uint64_t(k >> 1) << 1;
+        if (i.mask == 3) {
+            if (i.part != Part::F16 || i.imm || (i.d.n & 1)) throw Error("internal error: two numbers of 16 bits");
+            w |= field(2, 34) | field(uint64_t(k + 1), 16);
+        }
         break;
     }
     case Opcode::Pack: {
@@ -206,6 +215,12 @@ uint64_t encode(const Instruction& i, int offset) {
         break;
     }
     case Opcode::LoadInternal: case Opcode::PackHalf:
+        if (i.op == Opcode::LoadInternal && i.half) {
+            if (a.r.n & 1) throw Error("internal error: numbers of 16 bits for an internal register");
+            w = top(8) | skip | pred | field(5, 41) | field(6, 38) | field(i.mask, 34) | dest_bank(i.d) | field(single7(i.d), 21) | field(i.mask == 15 ? 3 : 0, 19) | field(1, 16) | field(2, 14) | field(pair6(a.r), 8)
+                | s1(a.r) | s2({Bank::Immediate, 0});
+            break;
+        }
         w = top(8) | skip | pred | field(6, 41) | field(i.op == Opcode::PackHalf ? 5 : 6, 38) | field(i.mask, 34) | dest_bank(i.d) | field(single7(i.d), 21) | field(i.sel[3], 19)
             | field(i.sel[1], 16) | field(i.sel[2], 14) | field(pair6(a.r), 8) | field(uint64_t(i.sel[0] >> 1), 7) | field(pair6(b.r), 1) | uint64_t(i.sel[0] & 1) | s1(a.r) | s2(b.r);
         break;
@@ -226,7 +241,7 @@ uint64_t encode(const Instruction& i, int offset) {
         w = top(29) | (sec ? skip_invalid : skip) | pred | field(!sec, 50) | field(check(i.imm - 1, 16), 44) | field(first_bank(i.d), 39) | bit(34) | field(single7(i.d), 21)
             | field(single7(a.r), 14) | field(check(b.r.n, 128), 7) | s1(b.r) | s2({Bank::Immediate, 0});
         break;
-    case Opcode::Wait: w = 0xf920000000000000ull; break;
+    case Opcode::Wait: w = 0xf920000000000000ull; break; // the mark below works here, too
     case Opcode::Test: case Opcode::TestBits: case Opcode::TestLess: {
         // Compares with zero: a, a ^ b, or a - b
         static const int zero[5][2] = {{1, 2}, {2, 1}, {2, 1}, {1, 2}, {1, 2}}, sign[5][2] = {{0, 0}, {0, 0}, {1, 2}, {1, 2}, {2, 1}};
@@ -239,7 +254,12 @@ uint64_t encode(const Instruction& i, int offset) {
             // The second operand is the first word of its pair, or the same one as in the first operand.
             const Reg second = b.r.valid() ? b.r : Reg{Bank::Constant, 0};
             if ((second.n & 1) && !(a.r.n & 1)) throw Error("internal error: operands of a test");
-            w |= bit(47) | field(!(second.n & 1), 46) | field(14, 14) | field(uint64_t(a.r.n & 1), 36) | field(pair7(a.r), 7) | pair7(second) | s1(a.r) | s2(second);
+            if (i.larger.valid()) {
+                // The value goes to the same word of a pair as the one that is tested.
+                if ((i.larger.n ^ a.r.n) & 1 || i.larger.bank == Bank::Internal) throw Error("internal error: result of a test");
+                w = (w & ~bit(51)  & ~field(3, 32)) | bit(20) | dest_bank(i.larger) | field(pair7(i.larger), 21);
+            }
+            w |= bit(47) | field(!(second.n & 1), 46) | field(i.larger.valid() ? 10 : 14, 14) | field(uint64_t(a.r.n & 1), 36) | field(pair7(a.r), 7) | pair7(second) | s1(a.r) | s2(second);
         }
         else {
             w |= i.op == Opcode::TestBits ? field(3, 18) | field(2, 14) : field(1, 18) | field(i.is_signed ? 14 : 15, 14);
@@ -260,6 +280,7 @@ uint64_t encode(const Instruction& i, int offset) {
     case Opcode::Nop: w = 0xf800014000000000ull; break;
     case Opcode::NopEnd: w = 0xf804014000000000ull; break;
     case Opcode::Emit: w = 0xfb275000a0200000ull; break;
+    case Opcode::Dual: break;
     case Opcode::Label: throw Error("internal error: a label has no code");
     }
     if (i.no_switch) w |= (w >> 59) <= 7 || (w >> 59) == 31 ? bit(43) : bit(54);

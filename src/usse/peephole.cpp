@@ -1,4 +1,6 @@
 #include "vita_shaderc/usse/peephole.hpp"
+#include "vita_shaderc/usse/encoder.hpp"
+#include "vita_shaderc/compiler.hpp"
 
 #include <algorithm>
 #include <bitset>
@@ -34,7 +36,7 @@ std::vector<Live> liveness(const std::vector<Instruction>& c, const std::vector<
 namespace {
 
 bool in_pairs(Opcode o) { return o <= Opcode::Cmov; }
-bool computes(const Instruction& i) { return (i.op <= Opcode::Unpack) && !i.predicate; }
+bool computes(const Instruction& i) { return (i.op <= Opcode::Unpack) && !i.predicate && !i.wide && !(i.op == Opcode::Unpack && i.mask == 3); }
 bool is_copy(const Instruction& i) {
     if (i.predicate || i.half || (i.d.bank != Bank::Temp && i.d.bank != Bank::Primary)) return false;
     const Operand& s = i.s[0];
@@ -342,6 +344,155 @@ void simplify(std::vector<Instruction>& c) {
     }
 }
 
+void discard_early(std::vector<Instruction>& c) {
+    const auto end = std::find_if(c.begin(), c.end(), [](const Instruction& i) { return i.op == Opcode::Kill || i.op == Opcode::Depth; });
+    const size_t k = size_t(end - c.begin());
+    if (k + 2 >= c.size() || c[k + 1].op != Opcode::NopEnd || c[k + 2].op != Opcode::PhaseLast) return;
+    size_t s = k;
+    while (s > 0 && !ends_block(c[s - 1].op)) --s;
+    std::vector<Effects> e;
+    for (size_t q = s; q <= k; ++q) e.push_back(effects(c[q]));
+    // Behind branches a texture in the second phase may stop the GPU.
+    const bool ways = std::any_of(c.begin(), c.end(), [](const Instruction& i) { return i.op == Opcode::Branch; });
+    std::vector<char> stays(e.size());
+    stays.back() = 1;
+    auto inner = [](int u) { return u >= 1024; }; // internal registers and predicates do not reach the next phase
+    for (size_t q = 0; q + 1 < e.size(); ++q) {
+        const Instruction& i = c[s + q];
+        stays[q] = (is_memory(i.op) && (i.op != Opcode::Sample || ways)) || is_test(i.op) || i.predicate || i.op == Opcode::Dsx || i.op == Opcode::Dsy;
+    }
+    for (bool again = true; again;) {
+        again = false;
+        for (size_t q = e.size(); q-- > 0;) {
+            // What stays must not depend on what goes, in any way.
+            for (size_t j = 0; stays[q] && j < q; ++j)
+                if (!stays[j] && (touches(e[j].writes, e[q].reads) || touches(e[j].writes, e[q].writes) || touches(e[j].reads, e[q].writes))) stays[j] = again = true;
+            if (stays[q]) continue;
+            for (int u : e[q].reads) {
+                if (!inner(u)) continue;
+                size_t j = q;
+                while (j > 0 && !touches(e[j - 1].writes, {u})) --j;
+                if (j == 0 || stays[j - 1]) { stays[q] = again = true; break; }
+            }
+        }
+    }
+    std::vector<Instruction> r(c.begin(), c.begin() + long(s)), later;
+    for (size_t q = 0; q + 1 < e.size(); ++q) (stays[q] ? r : later).push_back(c[s + q]);
+    r.insert(r.end(), c.begin() + long(k), c.begin() + long(k) + 3);
+    // What leads to a texture must also be right for the neighbours of a pixel.
+    size_t last = later.size();
+    while (last > 0 && later[last - 1].op != Opcode::Sample) --last;
+    for (size_t q = 0; q < later.size(); ++q) { if (q >= last) later[q].helpers = false; r.push_back(later[q]); }
+    r.insert(r.end(), c.begin() + long(k) + 3, c.end());
+    c = std::move(r);
+}
+
+void join_tests(std::vector<Instruction>& c) {
+    std::vector<Effects> e;
+    for (const Instruction& i : c) e.push_back(effects(i));
+    std::vector<Live> behind = liveness(c, e);
+    auto word = [](const Operand& o, int k) { return Reg{o.r.bank, (o.r.n & ~1) + (o.lanes == Lanes::YY || (o.lanes == Lanes::XY && k) || (o.lanes == Lanes::YX && !k))}; };
+    auto general = [](const Reg& r) { return r.bank == Bank::Temp || r.bank == Bank::Primary; };
+    for (size_t t = 0; t < c.size(); ++t) {
+        if (c[t].op != Opcode::Test || c[t].predicate || c[t].larger.valid() || c[t].s[0].neg || c[t].s[0].abs || !general(c[t].s[0].r)) continue;
+        const Operand& second = c[t].s[1];
+        if (second.r.valid() && (second.r.bank != Bank::Constant || second.r.n != 0)) continue;
+        const Reg d = c[t].s[0].r;
+        size_t m = t;
+        while (m > 0 && !ends_block(c[m - 1].op) && !touches(e[m - 1].writes, {unit(d)})) --m;
+        if (m == 0) continue;
+        const Instruction& x = c[--m];
+        if (x.op != Opcode::Max || x.wide || x.predicate || x.secondary || e[m].writes != std::vector<int>{unit(d)}) continue;
+        const int lane = x.mask == 2;
+        int zero = -1;
+        for (int s = 0; s < 2; ++s) if (word(x.s[s], lane) == Reg{Bank::Constant, 0}) zero = s;
+        if (zero < 0) continue;
+        const Operand& o = x.s[1 - zero];
+        Reg from = word(o, lane);
+        if (!general(from) || o.neg || o.abs) continue;
+        // In the place of the test, or in that of the maximum if somebody reads it earlier
+        bool ok = true, up = false;
+        for (size_t q = m + 1; q < t && ok; ++q) ok = !touches(e[q].writes, {unit(from)}) && !touches(e[q].reads, {unit(d)});
+        if (!ok) {
+            ok = up = true;
+            for (int u = 1024; u < 1036; ++u) ok = ok && !behind[m].test(size_t(u)); // a test loses internal registers
+            for (size_t q = m + 1; q < t && ok; ++q) ok = !touches(e[q].writes, {unit(c[t].d)}) && !touches(e[q].reads, {unit(c[t].d)});
+        }
+        if (ok && ((from.n ^ d.n) & 1)) {
+            // Both must be the same word of a pair: the value is calculated in the place of the result.
+            ok = !behind[m].test(size_t(unit(from)));
+            size_t q = m;
+            while (ok && q > 0 && !ends_block(c[q - 1].op) && !touches(e[q - 1].writes, {unit(from)})) {
+                --q;
+                ok = !touches(e[q].reads, {unit(from), unit(d)}) && !touches(e[q].writes, {unit(d)});
+            }
+            ok = ok && q > 0 && !ends_block(c[q - 1].op) && !behind[q - 1].test(size_t(unit(d)));
+            if (!ok) continue;
+            if (behind[up ? m : t].test(size_t(unit({d.bank, d.n ^ 1})))) continue;
+            Instruction& p = c[q - 1];
+            ok = (p.op == Opcode::Dot || p.op == Opcode::Rcp || p.op == Opcode::Rsq || p.op == Opcode::Log || p.op == Opcode::Exp || p.op == Opcode::Mov) && !p.predicate && p.d == from && e[q - 1].writes == std::vector<int>{unit(from)};
+            if (!ok) continue;
+            p.d = from = d;
+            e[q - 1] = effects(p);
+        }
+        // The test writes both words of a pair.
+        if (!ok || behind[up ? m : t].test(size_t(unit({d.bank, d.n ^ 1})))) continue;
+        c[t].s[0].r = from;
+        c[t].larger = d;
+        if (up) { c[m] = c[t]; c.erase(c.begin() + long(t)); } else c.erase(c.begin() + long(m));
+        e.clear();
+        for (const Instruction& i : c) e.push_back(effects(i));
+        behind = liveness(c, e);
+        --t;
+    }
+}
+
+// Numbers that were unpacked only to go to an internal register go there directly.
+void fold_unpacks(std::vector<Instruction>& c) {
+    std::vector<Effects> e;
+    for (const Instruction& i : c) e.push_back(effects(i));
+    bool any = false;
+    for (size_t k = 0; k < c.size(); ++k) {
+        Instruction& i = c[k];
+        if (i.op != Opcode::LoadInternal || i.half || i.predicate || (i.mask != 7 && i.mask != 15)) continue;
+        Reg source;
+        bool ok = true;
+        for (int l = 0; l < 4 && ok; ++l) {
+            if (!(i.mask >> l & 1)) continue;
+            const Reg& p = i.s[i.sel[l] >> 1].r;
+            const int u = p.bank == Bank::Internal ? -1 : unit({p.bank, (p.n & ~1) + (i.sel[l] & 1)});
+            size_t q = k;
+            while (u >= 0 && q > 0 && !ends_block(c[q - 1].op) && !touches(e[q - 1].writes, {u})) --q;
+            ok = u >= 0 && q > 0 && c[q - 1].op == Opcode::Unpack && c[q - 1].part == Part::F16 && !c[q - 1].predicate && touches(e[q - 1].writes, {u});
+            if (!ok) break;
+            const Instruction& n = c[q - 1];
+            const Reg pair{n.s[0].r.bank, n.s[0].r.n & ~1};
+            const int part = 2 * (n.s[0].r.n & 1) + (n.mask == 3 ? u - unit(n.d) : n.imm);
+            ok = part == l && (!source.valid() || source == pair) && (pair.bank == Bank::Temp || pair.bank == Bank::Primary);
+            source = pair;
+            for (size_t x = q; x < k && ok; ++x) ok = !touches(e[x].writes, {unit(n.s[0].r)});
+        }
+        if (!ok) continue;
+        i.half = true;
+        i.s[0].r = source;
+        i.s[1] = {};
+        for (int l = 0; l < 4; ++l) i.sel[l] = uint8_t(l);
+        e[k] = effects(i);
+        any = true;
+    }
+    for (bool again = any; again;) {
+        again = false;
+        const std::vector<Live> behind = liveness(c, e);
+        for (size_t k = c.size(); k-- > 0;) {
+            if (c[k].op != Opcode::Unpack || std::any_of(e[k].writes.begin(), e[k].writes.end(), [&](int u) { return behind[k].test(size_t(u)); })) continue;
+            c.erase(c.begin() + long(k));
+            e.erase(e.begin() + long(k));
+            again = true;
+            break;
+        }
+    }
+}
+
 bool texture_to_output(std::vector<Instruction>& c) {
     size_t straight = c.size();
     while (straight > 0 && c[straight - 1].op != Opcode::Branch && c[straight - 1].op != Opcode::Label) --straight;
@@ -433,7 +584,7 @@ void remove_short_branches(std::vector<Instruction>& c) {
     // The end of instructions that can all run under a condition. Internal
     // registers stay out: they need their instructions side by side.
     auto body = [&](size_t k) {
-        while (k < c.size() && c[k].op < Opcode::Sample && c[k].op != Opcode::LoadInternal && c[k].op != Opcode::Dot && !c[k].predicate) ++k;
+        while (k < c.size() && c[k].op < Opcode::Sample && c[k].op != Opcode::LoadInternal && c[k].op != Opcode::Dot && !c[k].predicate && !c[k].wide) ++k;
         return k;
     };
     auto possible = [&](size_t from, size_t to, int p) {
@@ -472,6 +623,102 @@ void remove_short_branches(std::vector<Instruction>& c) {
             }
         }
     }
+}
+
+bool output_steps(std::vector<Instruction>& c, int early, bool& early_half) {
+    // The last straight piece, which ends with the colour
+    size_t first = c.size();
+    while (first > 0 && !ends_block(c[first - 1].op)) --first;
+    const Reg out{Bank::Primary, 0};
+    auto writes_out = [&](const Instruction& i) { const Effects e = effects(i); return std::count(e.writes.begin(), e.writes.end(), unit(out)) + std::count(e.writes.begin(), e.writes.end(), unit({out.bank, 1})) > 0; };
+    size_t colour = c.size(), alpha = c.size();
+    for (size_t k = c.size(); k-- > first;) {
+        if (!writes_out(c[k])) continue;
+        const Instruction& i = c[k];
+        if (i.op != Opcode::PackHalf || i.d != out || i.predicate) break;
+        if (i.mask == 8 && alpha == c.size() && colour == c.size()) alpha = k;
+        else if ((i.mask == 7 && alpha < c.size()) || (i.mask == 15 && alpha == c.size())) { colour = k; break; }
+        else break;
+    }
+    if (colour == c.size() || c[colour].s[0].r.bank != Bank::Internal) return false;
+    const Instruction& p = c[colour];
+    const int lanes = p.mask == 15 ? 4 : 3;
+    for (int l = 0; l < lanes; ++l) if (p.sel[l] != l) return false;
+    // The step that calculates it
+    auto touches = [&](const std::vector<int>& list, const Reg& r) { for (int l = 0; l < lanes; ++l) if (std::count(list.begin(), list.end(), unit(r, l))) return true; return false; };
+    size_t at = colour;
+    while (at > first && !touches(effects(c[at - 1]).writes, p.s[0].r)) --at;
+    if (at-- == first) return false;
+    Instruction x = c[at];
+    if (!x.wide || x.half || x.op > Opcode::Max || x.op == Opcode::Frc || x.d != p.s[0].r || (x.mask & p.mask) != p.mask) return false;
+    std::vector<int> open;
+    for (int l = 0; l < 4; ++l) if (x.mask >> l & 1) open.push_back(unit(x.d, l));
+    for (size_t k = at + 1; k < c.size(); ++k) {
+        const Effects e = effects(c[k]);
+        if (k != colour) for (int u : e.reads) if (std::count(open.begin(), open.end(), u)) return false;
+        for (int u : e.writes) open.erase(std::remove(open.begin(), open.end(), u), open.end());
+    }
+    x.half = true;
+    x.wide = 1;
+    x.mask = p.mask;
+    x.d = out;
+    x.helpers = p.helpers;
+    const int sources = x.op == Opcode::Mad ? 3 : 2;
+    size_t sample = c.size();
+    bool from_early = false, with_alpha = false;
+    for (int s = 0; s < sources; ++s) {
+        Operand& o = x.s[s];
+        if (o.r.bank == Bank::Internal) continue;
+        // Other operands have 16 bits now: only a texel that nobody else reads can follow.
+        if (sample < c.size() || from_early || (o.r.bank != Bank::Temp && o.r.bank != Bank::Primary) || (o.r.n & 1)) return false;
+        const std::vector<int> words{unit(o.r), unit({o.r.bank, o.r.n + 1}), unit({o.r.bank, o.r.n + 2}), unit({o.r.bank, o.r.n + 3})};
+        auto meets = [&](const std::vector<int>& list) { return std::find_first_of(list.begin(), list.end(), words.begin(), words.end()) != list.end(); };
+        size_t k = at;
+        while (k > first && !meets(effects(c[k - 1]).writes)) if (meets(effects(c[--k]).reads)) return false;
+        if (k > first) {
+            const Instruction& t = c[k - 1];
+            if (t.op != Opcode::Sample || t.half || t.gather || t.predicate || t.d != o.r) return false;
+            sample = k - 1;
+        } else {
+            for (size_t q = 0; q < first; ++q) { const Effects e = effects(c[q]); if (meets(e.reads) || meets(e.writes)) return false; }
+            if (o.r.bank != Bank::Primary || o.r.n != early) return false;
+            from_early = true;
+        }
+        std::vector<int> left = words;
+        for (size_t q = at + 1; q < c.size(); ++q) {
+            const Effects e = effects(c[q]);
+            for (int u : e.reads) {
+                if (!std::count(left.begin(), left.end(), u)) continue;
+                // The alpha value can come along with a product.
+                const Reg w{c[q].s[c[q].sel[3] >> 1].r.bank, (c[q].s[c[q].sel[3] >> 1].r.n & ~1) + (c[q].sel[3] & 1)};
+                if (q != alpha || x.op != Opcode::Mul || lanes != 3 || w != Reg{o.r.bank, o.r.n + 3}) return false;
+                with_alpha = true;
+            }
+            for (int u : e.writes) left.erase(std::remove(left.begin(), left.end(), u), left.end());
+        }
+    }
+    if (with_alpha) {
+        if (x.s[0].r.bank != Bank::Internal) std::swap(x.s[0], x.s[1]);
+        if (x.s[1].neg) { x.s[0].neg = !x.s[0].neg; x.s[1].neg = false; }
+        if (x.s[0].neg || x.s[0].abs || x.s[1].abs) return false;
+        x.s[0].pick[3] = 5; // 1
+        x.s[1].pick[3] = 3;
+        x.mask = 15;
+    }
+    if (x.s[sources == 3 ? 0 : 1].neg) return false;
+    // It moves to the place of the pack, when its operands are still there.
+    const std::vector<int> reads = effects(c[at]).reads;
+    for (size_t k = at + 1; k < colour; ++k) for (int u : effects(c[k]).writes) if (std::count(reads.begin(), reads.end(), u)) return false;
+    try { (void)encode(x, 0); } catch (const Error&) { return false; }
+    std::vector<Instruction> r;
+    for (size_t k = 0; k < c.size(); ++k) {
+        if (k == at || (k == alpha && with_alpha)) continue;
+        r.push_back(k == colour ? x : c[k]);
+        if (k == sample) r.back().half = true;
+    }
+    c = std::move(r);
+    early_half = from_early;
+    return true;
 }
 
 } // namespace vsc::usse

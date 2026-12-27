@@ -36,6 +36,27 @@ void widen(std::vector<Instruction>&);
 bool half_sums(std::vector<Instruction>&, const std::function<Reg(float)>& half_constant, const std::function<bool(Reg, float&)>& value, int early, bool& early_half);
 // Closes gaps between the temporaries. The fewer a program has, the more threads run.
 void close_gaps(std::vector<Instruction>&);
+// Gives the temporaries new places in a finished program, so that it needs fewer.
+// They may also use the first `primary` primary attributes after the last use of those.
+void share_places(std::vector<Instruction>&, int primary);
+// Joins two independent operations to one instruction (dual.cpp). Runs behind the scheduler.
+void pair_up(std::vector<Instruction>&);
+// schedule() and pair_up(), and then up to `effort` other orders for every piece (ordering.cpp)
+void arrange(std::vector<Instruction>&, int effort);
 bool early_textures(std::vector<Instruction>&, int most_registers);
+
+// Moves work that only the colour needs behind the end of discarded pixels.
+void discard_early(std::vector<Instruction>&);
+
+// Joins max(x, 0) with a test of the result.
+void join_tests(std::vector<Instruction>&);
+
+// Lets the last step write the colour with 16 bits itself. A texel that only this step
+// needs is read with 16 bits, too. early: register of the texel that is there at the start,
+// or -1; early_half tells that this one must come with 16 bits.
+bool output_steps(std::vector<Instruction>&, int early, bool& early_half);
+
+// Joins the unpacking of 16-bit numbers with the load of an internal register.
+void fold_unpacks(std::vector<Instruction>&);
 
 } // namespace vsc::usse

@@ -19,6 +19,7 @@ All others have 32 bits. Most float instructions work on pairs that start at an 
 | Imad, Imad16 | integer multiply and add |
 | Pack, Unpack, PackHalf | conversions between float and parts of a word |
 | Dot, LoadInternal | four lanes with an internal register |
+| Dual | two operations in one instruction |
 | Sample, Fetch, Wait | texture, uniform memory, waiting for both |
 | Test, TestBits, TestLess, TestFace | set a predicate |
 | Branch, Kill, Depth, Phase..., Emit | control |
@@ -27,10 +28,23 @@ All others have 32 bits. Most float instructions work on pairs that start at an 
 
 - **Cmov:** `< 0` looks at the sign bit only, so -0 counts as negative.
 - **Test:** two tests, on zero and on the sign. Bit 39 set: both must pass. Clear: one is enough. `<= 0` and `>= 0`
-  need it clear, all others set.
+  need it clear, all others set. The value that is tested can be a - b, but also the larger one of a and b (10 in the
+  field at bit 14), and bit 20 writes it to a register, too: to the word of the pair that the first operand has there. The other word of this pair is lost.
 - **Imad:** one step multiplies with 16 bits of the second factor. A full product takes two steps, the first
   one into an internal register.
-- **Pack:** only the selected halves of the destination change. The others keep their old value.
+- **Pack:** only the selected halves of the destination change. The others keep their old value. From a float to an integer
+  it rounds, it does not cut off: `int(x)` needs floor(|x|) first.
+- **Unpack** of 16-bit floats writes two words at once, and three or four to an internal register.
+- **Fetch** reads up to 16 words at once.
+- **Wait** can carry the mark against a change of the thread (bit 43). It needs no `nop` behind it.
+- **Rcp, Rsq, Log, Exp** read any word of an internal register, bits 35 and 36 say which.
+- **Mad, second form** (four words of any register in the middle): the sign of the product stands at the middle operand
+  (bit 38), that of the sum in bit 36. Bit 11 is no sign, although it looks like one.
+- **Dual:** two operations with three or four lanes, or one with lanes and one with a number. Together they have one
+  operand and one result anywhere, all others are internal registers. Each needs a unit of its own: only one of mad, dp,
+  mul and add with lanes; only one mov; only one of rcp, rsq, log and exp. Two that need the same one hang nothing, but the
+  result is wrong. With four lanes a dp, mul, add or mad also needs the unit for single numbers. An operation with one
+  operand must not stand in front of a mad, only behind it. An internal result gets all lanes, also those that nobody wants. There is no mark against a change of the thread.
 - **Kill, Depth:** the register with the constant 0xe000 must have an even number. The depth operand of `depthf`
   counts single registers.
 - **Iterators:** an input with two or more words starts at an even register. If the layout asks for an odd one,

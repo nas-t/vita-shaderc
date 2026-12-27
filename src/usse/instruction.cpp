@@ -12,7 +12,7 @@ int unit(Reg r, int component) {
 
 bool is_memory(Opcode o) { return o == Opcode::Sample || o == Opcode::Fetch; }
 bool ends_block(Opcode o) { return o >= Opcode::Branch; }
-bool can_forbid_switch(Opcode o) { return !is_memory(o) && o != Opcode::Wait && !(o >= Opcode::Test); }
+bool can_forbid_switch(Opcode o) { return !is_memory(o) && !(o >= Opcode::Test); }
 
 Effects effects(const Instruction& i) {
     Effects e;
@@ -32,10 +32,24 @@ Effects effects(const Instruction& i) {
             write({i.d.bank, (i.d.n & ~1) + k});
         }
     };
+    if (i.op == Opcode::Dual) {
+        for (const Instruction& x : i.both) {
+            const Effects o = effects(x);
+            e.reads.insert(e.reads.end(), o.reads.begin(), o.reads.end());
+            e.writes.insert(e.writes.end(), o.writes.begin(), o.writes.end());
+        }
+        return e;
+    }
     if (i.wide && i.half) {
         for (int k = 0; k < 4; ++k) {
-            for (int s = 0; s < (i.op == Opcode::Mad ? 3 : 2); ++s) read({i.s[s].r.bank, (i.s[s].r.n & ~1) + i.s[s].pick[k] / 2});
-            if (k < 2) write({i.d.bank, (i.d.n & ~1) + k});
+            if (!(i.mask >> k & 1)) continue;
+            for (int s = 0; s < (i.op == Opcode::Mad ? 3 : 2); ++s) {
+                const Operand& o = i.s[s];
+                if (o.pick[k] > 3) continue; // a number
+                if (o.r.bank == Bank::Internal) e.reads.push_back(unit(o.r, o.pick[k])); // these keep 32 bits
+                else read({o.r.bank, (o.r.n & ~1) + o.pick[k] / 2});
+            }
+            if (!(k & 1)) write({i.d.bank, (i.d.n & ~1) + k / 2});
         }
         return e;
     }
@@ -67,8 +81,10 @@ Effects effects(const Instruction& i) {
     case Opcode::Mul: case Opcode::Add: case Opcode::Frc: case Opcode::Dsx: case Opcode::Dsy: case Opcode::Min: case Opcode::Max: pairs(2); break;
     case Opcode::MovPair: pairs(1); break;
     case Opcode::Rcp: case Opcode::Rsq: case Opcode::Log: case Opcode::Exp: case Opcode::Mov: case Opcode::Unpack:
-        read(i.s[0].r);
+        if (i.s[0].r.bank == Bank::Internal) e.reads.push_back(unit(i.s[0].r, i.s[0].pick[0]));
+        else read(i.s[0].r);
         write(i.d);
+        if (i.op == Opcode::Unpack && i.mask == 3) write({i.d.bank, i.d.n + 1});
         break;
     case Opcode::Pack:
         read(i.s[0].r);
@@ -86,6 +102,10 @@ Effects effects(const Instruction& i) {
         write(i.d);
         break;
     case Opcode::LoadInternal: case Opcode::PackHalf:
+        if (i.op == Opcode::LoadInternal && i.half) {
+            for (int k = 0; k < 4; ++k) if (i.mask >> k & 1) { read({i.s[0].r.bank, i.s[0].r.n + k / 2}); e.writes.push_back(unit(i.d, k)); }
+            break;
+        }
         for (int k = 0; k < 4; ++k) {
             if (!(i.mask >> k & 1)) continue;
             if (i.s[0].r.bank == Bank::Internal) e.reads.push_back(unit(i.s[0].r, i.sel[k]));
@@ -115,7 +135,11 @@ Effects effects(const Instruction& i) {
         break;
     case Opcode::Test: case Opcode::TestFace:
         read(i.s[0].r);
-        if (i.op == Opcode::Test) read(i.s[1].r);
+        if (i.op == Opcode::Test) {
+            read(i.s[1].r);
+            // Measured: the other word of the pair changes, too.
+            if (i.larger.valid()) for (int k = 0; k < 2; ++k) write({i.larger.bank, (i.larger.n & ~1) + k});
+        }
         e.writes.push_back(unit(i.d));
         break;
     case Opcode::TestBits: case Opcode::TestLess:

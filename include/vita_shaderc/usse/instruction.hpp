@@ -12,7 +12,8 @@ enum class Opcode : uint8_t {
     Mad, Mul, Add, Frc, Dsx, Dsy, Min, Max, // Frc: a - floor(b)
     MovPair, Cmov,                          // Cmov: (a test 0) ? b : c
     // one register
-    Rcp, Rsq, Log, Exp, Mov,
+    Rcp, Rsq, Log, Exp, // pick[0] of an internal operand is its word
+    Mov,
     And, Or, Xor, Shl, Shr, Asr,
     Imad,       // a * (low half of b) + c; imm = 1: a * (high half of b, in place) + c
     Imad16,     // low halves of a and b, c has 32 bits
@@ -22,6 +23,7 @@ enum class Opcode : uint8_t {
     LoadInternal, // up to four words from two pairs to an internal register
     Dot,          // a: four words, b: internal register
     PackHalf,     // two pairs to four half precision numbers in two words
+    Dual,         // the two instructions in `both` at the same time
     // memory
     Sample, Fetch, Wait,
     // predicates and control
@@ -63,9 +65,12 @@ struct Instruction {
     bool gather = false;   // Sample: the four texels a filter would mix, one behind the other
     bool is_signed = false, inverted = false;
     bool helpers = true;   // also for pixels that only help with derivatives
+    int group = 0;          // instructions that came from the same operation with vectors, 0: unknown
     bool secondary = false; // part of the secondary program
     bool apart = false;     // Branch: the pixels of a quad may take different ways
     bool no_switch = false; // no change of the thread behind the next instruction
+    Reg larger;             // Test: tests the larger one of both operands and also writes it here; the other word of the pair is lost
+    std::vector<Instruction> both;
 };
 
 // Registers an instruction reads and writes, as unique numbers. Constants and

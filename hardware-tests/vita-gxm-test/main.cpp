@@ -356,8 +356,15 @@ void run_bench(Reader r) {
     std::string report = "clock " + std::to_string(scePowerGetGpuClockFrequency()) + "\n";
     unsigned layers_now = 2;
     for (uint32_t job = 0; job < count; ++job) {
-        const std::string name = r.name(), uniform = r.name();
-        const float* values = reinterpret_cast<const float*>(r.bytes(16));
+        const std::string name = r.name();
+        struct { std::string name; unsigned count; const float* values; } uniforms[16];
+        const uint32_t uniform_count = r.u32();
+        if (uniform_count > 16) { log("%s: too many uniforms\n", name.c_str()); return; }
+        for (uint32_t k = 0; k < uniform_count; ++k) {
+            uniforms[k].name = r.name();
+            uniforms[k].count = r.u32();
+            uniforms[k].values = reinterpret_cast<const float*>(r.bytes(uniforms[k].count * 4));
+        }
         const uint32_t kind = r.u32(); // 1: vertices, 2: without blending
         const bool for_vertices = kind == 1, compare = r.u32();
         const uint32_t vertex_size = r.u32(), fragment_size = r.u32();
@@ -410,8 +417,13 @@ void run_bench(Reader r) {
                 void* defaults = nullptr;
                 if (sceGxmProgramGetDefaultUniformBufferSize(gxp)) x = s ? sceGxmReserveFragmentDefaultUniformBuffer(context, &defaults) : sceGxmReserveVertexDefaultUniformBuffer(context, &defaults);
                 if (x < 0) e = x;
-                const SceGxmProgramParameter* p = uniform.empty() ? nullptr : sceGxmProgramFindParameterByName(gxp, uniform.c_str());
-                if (p && defaults) sceGxmSetUniformDataF(defaults, p, 0, 4, values);
+                for (uint32_t k = 0; k < uniform_count && defaults; ++k) {
+                    const SceGxmProgramParameter* p = sceGxmProgramFindParameterByName(gxp, uniforms[k].name.c_str());
+                    if (!p) continue;
+                    const unsigned room = sceGxmProgramParameterGetArraySize(p) * sceGxmProgramParameterGetComponentCount(p);
+                    const int f = sceGxmSetUniformDataF(defaults, p, 0, std::min(room, uniforms[k].count), uniforms[k].values);
+                    if (f < 0) log("%s: uniform %s: %08x\n", name.c_str(), uniforms[k].name.c_str(), f);
+                }
             }
             for (unsigned k = 0; k < sceGxmProgramGetParameterCount(program[1].gxp); ++k) {
                 const SceGxmProgramParameter* p = sceGxmProgramGetParameter(program[1].gxp, k);
@@ -463,7 +475,7 @@ void run_bench(Reader r) {
 
 void run_jobs() {
     const std::vector<uint8_t> file = read_file(DIR "jobs.bin");
-    if (file.size() >= 12 && !memcmp(file.data(), "VSCB", 4)) { run_bench(Reader{file.data() + 4, file.data() + file.size()}); return; }
+    if (file.size() >= 12 && !memcmp(file.data(), "VSC2", 4)) { run_bench(Reader{file.data() + 4, file.data() + file.size()}); return; }
     if (file.size() < 8 || memcmp(file.data(), "VSCJ", 4)) { log("jobs.bin is no job file\n"); return; }
     Reader r{file.data() + 4, file.data() + file.size()};
     const uint32_t count = r.u32(), texture_count = r.u32();

@@ -249,7 +249,7 @@ Ins decode(uint64_t w, bool sec) {
             i.s0.num = bits(w, 28, 2);
             i.s2.num = bits(w, 12, 2);
             i.s0.abs = bits(w, 46, 1);
-            i.s0.neg = bits(w, 11, 1);
+            if (bits(w, 11, 1)) i.op = Op::Unknown; // is no sign of the first operand; meaning not known
             i.s2.neg = bits(w, 36, 1);
             i.s2.abs = bits(w, 35, 1);
             auto pick = [&](int code, bool ext) { return sw(four ? (ext ? vec4_ext : vec4_std)[code] : (ext ? vec3_ext : vec3_std)[code]); };
@@ -727,7 +727,7 @@ struct Runner {
     }
     float getf(Machine& m, const Opnd& o, int c, int offset = 0) {
         const uint32_t u = raw(m, o, c, offset);
-        if (u == 0x7fc0dead) unset = true;
+        if (u == 0x7fc0dead || (o.fmt == Fmt::F16 && o.bank != Bank::Internal && (u == 0x7dad || u == 0x7fc0))) unset = true; // 0x7dad: a half without a value
         float f;
         if (o.fmt == Fmt::F16 && o.bank != Bank::Internal && o.bank != Bank::Immediate) f = half_to_float(uint16_t(u));
         else if (o.fmt == Fmt::F16 && o.bank == Bank::Internal && o.swz.c[c] >= 4) f = half_to_float(uint16_t(u));
@@ -768,6 +768,7 @@ struct Runner {
         else { const int s = 8 * (c & 3); r[reg] = (r[reg] & ~(0xffu << s)) | (u & 0xff) << s; }
     }
     void setf(Machine& m, const Opnd& o, int c, float f, int offset = 0) {
+        if (o.fmt == Fmt::F16 && o.bank != Bank::Internal && as_bits(f) == 0x7fc0dead) { setraw(m, o, c, offset, 0x7dad); return; }
         if (std::isnan(f)) special = true;
         if (o.fmt == Fmt::F16 && o.bank != Bank::Internal) setraw(m, o, c, offset, float_to_half(f));
         else setraw(m, o, c, offset, as_bits(f));
@@ -820,6 +821,10 @@ struct Runner {
         for (int c = 0; c < 4; ++c) {
             if (!scalar && !(mask >> c & 1)) continue;
             const int k = scalar ? 0 : c;
+            // Such an instruction always writes whole registers, also words that nobody needs.
+            // Without a value they get none; using one is the mistake.
+            const bool before = unset;
+            struct Mark { bool& u; bool before; float& r; bool vector; ~Mark() { if (vector && u && !before) { u = false; const uint32_t n = 0x7fc0dead; std::memcpy(&r, &n, 4); } } } mark{unset, before, r[c], !scalar};
             const float a = getf(m, s[0], k);
             if (op == Op::Mov) r[c] = a;
             else if (op == Op::Mad) r[c] = a * getf(m, s[1], k) + getf(m, s[2], k);
@@ -963,6 +968,9 @@ struct Runner {
             return;
         }
         case Op::Dual: {
+            // Measured: two operations with vectors, two copies or two functions disturb each other.
+            const auto unit = [](int code) { return code < 5 ? 0 : code == 5 ? 1 : code == 6 || code == 7 || code >= 12 ? 2 : 3; };
+            if (unit(i.a) == unit(i.b) && unit(i.a) != 3) fail("two operations for one unit");
             float a[4], b[4];
             half_of_dual(m, Op(i.c), i.a, i.t, i.n1, i.mask, i.dims, a);
             half_of_dual(m, i.op2, i.b, i.u, i.n2, i.mask2, i.dims, b);
@@ -972,7 +980,11 @@ struct Runner {
         }
         case Op::Test:
             m.pred[i.d.num] = compare(m, i, i.c);
-            if (i.mask && (i.a >> 4) == 0) setf(m, i.d2, i.c & 3, float(tested));
+            if (i.mask && (i.a >> 4) == 0) {
+                // Measured: the other words of the pair or internal register change, too.
+                for (int c = 0; c < (i.d2.bank == Bank::Internal ? 4 : 2); ++c) if (c != (i.c & 3)) setraw(m, i.d2, c, 0, 0x7fc0dead);
+                setf(m, i.d2, i.c & 3, float(tested));
+            }
             return;
         case Op::TestMask: {
             const int n = i.c == 1 ? 1 : 4;
@@ -1006,7 +1018,12 @@ struct Runner {
                     for (int c = 0; c < 4; ++c) if (mask >> c & 1) f[c] = part(i.s0, c, o0) * part(i.s1, c, o1) + part(i.s2, c, o2);
                     break;
                 }
-                for (int c = 0; c < 4; ++c) if (mask >> c & 1) f[c] = getf(m, i.s0, c, o0) * getf(m, i.s1, c, o1) + getf(m, i.s2, c, o2);
+                for (int c = 0; c < 4; ++c) if (mask >> c & 1) {
+                    const bool before = unset;
+                    f[c] = getf(m, i.s0, c, o0) * getf(m, i.s1, c, o1) + getf(m, i.s2, c, o2);
+                    // This form always writes both halves of a word. The other one stays without a value.
+                    if (i.d.fmt == Fmt::F16 && i.d.bank != Bank::Internal && unset && !before) { unset = false; f[c] = as_float(0x7fc0dead); }
+                }
                 break;
             case Op::Mul: case Op::Add: case Op::Frc: case Op::Min: case Op::Max:
                 for (int c = 0; c < 4; ++c) if (mask >> c & 1) {
@@ -1082,7 +1099,8 @@ struct Runner {
                         if (is_float(sf)) {
                             const bool s = df == Fmt::S8 || df == Fmt::S16;
                             if (i.a) x = std::nearbyint(std::clamp(x, s ? -1.0 : 0.0, 1.0) * top[int(df)]);
-                            else x = std::clamp(std::trunc(x), s ? -top[int(df)] - 1 : 0.0, top[int(df)]);
+                            else if (x != std::trunc(x)) { fail("a fraction becomes an integer"); return; } // Measured: they are not cut off.
+                            else x = std::clamp(x, s ? -top[int(df)] - 1 : 0.0, top[int(df)]);
                         }
                         setraw(m, i.d, c, od, uint32_t(int64_t(x)));
                     }

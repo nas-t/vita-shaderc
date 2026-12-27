@@ -17,10 +17,19 @@ There is no intermediate representation of our own. `backend/value_mapping` is a
    Inlining and SSA construction are required, the other passes are optional (`--no-opt`).
 2. **Analysis.** Interfaces, uniform layout, unsupported operations, dominators, loops, and blocks that not
    all four pixels of a quad run (`divergent_blocks`).
+   `spirv/algebra` rewrites the arithmetic of the SPIR-V code itself: normalize, length and distance become steps that
+   others can share, the same calculation is done once, factors that are the same for all pixels are multiplied
+   first, sums are ordered so that products join them, and common factors are taken out (a * x + b * x * y becomes
+   x * (a + b * y)).
 3. **Use of values.** For every component: needed or not, first and last position. Work that only depends on
    uniforms moves to the secondary program, which runs once for each draw call.
 4. **Translation.** Blocks are visited in order. Registers are taken when a value appears and given back
-   behind its last use (linear scan on SSA ids). Phis become moves at the end of the preceding blocks.
+   behind its last use (linear scan on SSA ids). Phis become moves at the end of the preceding blocks. Most of these
+   moves are not needed, because the phi, its operands and the results that go on to it get the same register where
+   none of them is needed while another one lives there (`may_share`, `into_phi`).
+   Words that lie next to each other in a buffer are read together, up to 16 at a time (`find_neighbours`). Two
+   uniforms that do not lie side by side are joined to a pair by the secondary program (`uniform_pair`). Filters, which
+   only multiply texels by small numbers and add them, calculate with 16 bits (`backend/half_values.cpp`).
 5. **Simplification** (`usse/peephole`). Copies and instructions without a use go. Then everything that decides about a
    branch is marked to run for helper pixels as well.
    A texture whose colour only goes to the output writes it there itself, as 16-bit numbers. If the colour is a sum
@@ -30,9 +39,19 @@ There is no intermediate representation of our own. `backend/value_mapping` is a
    internal registers. A straight piece only changes if it becomes shorter; `--no-wide` leaves the step out.
    These steps may calculate -(b - a) for a - b, 0 * x + c for a constant c and exp2(x + n) for 2^n * exp2(x). The sign
    of a zero, infinite numbers and the last bit can differ from the order in the source.
+   `join_tests` calculates max(x, 0) and its test in one instruction.
+   `usse::output_steps` lets the last step write the colour with 16 bits itself, `usse::discard_early` moves work that only
+   the colour needs behind the `kill`, and `usse::share_places` gives the temporaries new places, so that fewer are used.
 6. **Scheduling.** Every straight piece is ordered by the longest chain; texture reads go early and their
    users late. Then waits are inserted, and marks that keep a thread running while an internal register is in use.
+   `usse/dual` puts two operations into one instruction where the units and operands allow it. For the shortest version
+   `usse/ordering` then tries up to 200 orders of every straight piece, with a new choice of internal registers, and
+   counts what they cost.
 7. **Encoder** and **GXP writer.**
+
+What pays depends on the shader. So `compiler.cpp` translates the program up to six times (three levels of algebra, each with
+and without calculating constant components at once) and takes the shortest result. Versions that would come out the
+same are left out.
 
 If registers run out, `translate` repeats the work with fewer uniforms in registers, then without moving
 work to the secondary program, and at last without early textures.

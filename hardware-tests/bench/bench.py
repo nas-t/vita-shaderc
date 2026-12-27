@@ -6,9 +6,10 @@
 
 Each line of LIST: name, kind (pixels, opaque: pixels without blending, or vertices), and for each compiler
 its name = program file. Behind `with` the other program of the pair, behind
-`uniform` a name and four numbers, behind `values` the four numbers of aValues. The first compiler is the reference.
+`uniform` a name and its numbers (any count, any number of uniforms), behind `values` the four numbers of aValues. The first compiler is the reference.
 """
 import random
+import re
 import statistics
 import struct
 import sys
@@ -21,13 +22,18 @@ def entries(path):
         w = line.split()
         if not w:
             continue
-        e = {"name": w[0], "kind": w[1], "programs": [], "with": None, "uniform": ("", [0.0] * 4), "values": [10.0, 20.0, 30.0, 3.0]}
+        e = {"name": w[0], "kind": w[1], "programs": [], "with": None, "uniforms": [], "values": [10.0, 20.0, 30.0, 3.0]}
         k = 2
         while k < len(w):
             if w[k] == "with":
                 e["with"], k = w[k + 1], k + 2
             elif w[k] == "uniform":
-                e["uniform"], k = (w[k + 1], [float(x) for x in w[k + 2:k + 6]]), k + 6
+                name, k = w[k + 1], k + 2
+                numbers = []
+                while k < len(w) and re.fullmatch(r"-?[0-9.]+(e-?[0-9]+)?", w[k]):
+                    numbers.append(float(w[k]))
+                    k += 1
+                e["uniforms"].append((name, numbers))
             elif w[k] == "values":
                 e["values"], k = [float(x) for x in w[k + 1:k + 5]], k + 5
             else:
@@ -57,10 +63,10 @@ def pack(out, path):
             for x, y in ((0, 0), (2, 0), (0, 2)):  # one triangle over the whole screen
                 at = (0, 0, 0, 1) if vertices else (2 * x - 1, 1 - 2 * y, 0.5, 1)
                 corners += struct.pack("<12f", *at, x * WIDTH / 256, y * HEIGHT / 256, x * WIDTH / 4096, y * HEIGHT / 4096, *e["values"])
-            jobs.append(text(f"{e['name']}/{compiler}") + text(e["uniform"][0]) + struct.pack("<4f", *e["uniform"][1])
+            jobs.append(text(f"{e['name']}/{compiler}") + struct.pack("<I", len(e["uniforms"])) + b"".join(text(u) + struct.pack(f"<I{len(v)}f", len(v), *v) for u, v in e["uniforms"])
                         + struct.pack("<4I", ("pixels", "vertices", "opaque").index(e["kind"]), n > 0, len(pair[0]), len(pair[1])) + block(pair[0]) + block(pair[1]) + corners)
-    data = b"VSCB" + struct.pack("<2I", len(jobs), 2)
-    for unit, w, h in ((0, 256, 256), (1, 256, 512)):
+    data = b"VSC2" + struct.pack("<2I", len(jobs), 6)
+    for unit, w, h in ((0, 256, 256), (1, 256, 512), (2, 256, 256), (3, 256, 256), (4, 256, 256), (5, 256, 256)):
         texels = bytearray(rnd.randbytes(w * h * 4))
         if unit == 0:  # every fourth block of 8 x 8 texels is transparent
             empty = {(x, y) for x in range(w // 8) for y in range(h // 8) if rnd.random() < 0.25}

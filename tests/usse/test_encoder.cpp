@@ -217,6 +217,7 @@ TEST(usse, "every instruction under a condition") {
     for (const Instruction& i : all) {
         m.reals();
         for (int k = 4; k < 10; ++k) m.in[k] = as_bits(std::fabs(as_float(m.in[k])) + 1.0f);
+        if (i.op == Opcode::Pack) for (int k = 4; k < 10; ++k) m.in[k] = as_bits(std::floor(as_float(m.in[k]))); // no fractions
         const std::vector<uint32_t> old = m.run({}), now = m.run({i});
         CHECK(old != now);
         for (int yes = 0; yes < 2; ++yes) for (int p : {1, 5}) {

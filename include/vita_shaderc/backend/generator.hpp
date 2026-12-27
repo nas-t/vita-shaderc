@@ -16,6 +16,9 @@ namespace vsc::backend {
 // Choices that are made again if the registers do not suffice
 struct Layout {
     int uniform_words = 100;   // of the default buffer in secondary attributes
+    bool fold = false;           // see ValueMap
+    bool half_values = true;     // filters with 16 bits, see half_values.cpp
+    bool join_loads = true;      // neighbours in a uniform buffer arrive together
     int data_words = 0;        // constants, addresses and samplers
     bool hoist = true;         // work on uniforms goes to the secondary program
     bool hoist_loads = true;
@@ -28,6 +31,7 @@ public:
     void run();
     gxm::Metadata out;
     int data_words() const { return e.data.used; }
+    bool folds() const { return map.folds; }
 
 private:
     enum class Kind : uint8_t { Float, Int, Bool };
@@ -74,12 +78,21 @@ private:
     void finish();
     struct EarlyTexture { int unit; int coordinates; bool cube; std::vector<const Instruction*> users; };
     std::vector<EarlyTexture> early_textures;
+    struct HalfValue { spv::Op op = spv::OpNop; Id a = 0, b = 0; float k = 0; }; // a * k + b; without a: a texel
+    std::map<Id, HalfValue> halves;
+    std::map<Id, Reg> half_places;
+    int half_early = -1;         // number of the early texture with 16 bits
+    void find_half_values();
+    bool half_operation(const Instruction&);
+    int last_use(Id) const;
     int input_of(const Words&, int dims) const;
 
     // ---- control_flow.cpp ----
     std::set<int> skipped;                       // blocks that only discard
     std::vector<std::pair<Reg, Src>> moves(int from, int to);
     void allocate_phis();
+    bool may_share(Reg, const Instruction&, int w, int home) const;
+    bool into_phi(const Instruction&, const std::vector<int>& lanes, Regs&);
     void edge(int to, bool last);
     void jump(int to);
     void terminator(const Instruction&);
@@ -107,6 +120,12 @@ private:
     void gather(const Instruction&, const std::vector<int>& lanes, const Regs&);
     void load(const Instruction&, const std::vector<int>&, const Regs&);
     void fetch(const Pointer&, const std::vector<int>&, const Regs&);
+    void fetch(const Pointer&, int word, int count, Reg);
+    struct Neighbours { std::vector<const Instruction*> loads; int first = 0, words = 0; };
+    std::map<const Instruction*, Neighbours> neighbours;
+    std::set<const Instruction*> joined;         // already read together with another one
+    void find_neighbours();
+    bool load_neighbours(const Instruction&);
     void store(const Instruction&);
     std::vector<int> positions(const Pointer&, Src& index); // all places the pointer may have
     Src integer_divide(const Src& a, const Src& b, Src* rest);

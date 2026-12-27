@@ -1,9 +1,12 @@
 #include "vita_shaderc/compiler.hpp"
 
+#include <algorithm>
+
 #include <spirv-tools/libspirv.hpp>
 
 #include "vita_shaderc/backend/translator.hpp"
 #include "vita_shaderc/gxp/writer.hpp"
+#include "vita_shaderc/spirv/algebra.hpp"
 #include "vita_shaderc/spirv/analyzer.hpp"
 #include "vita_shaderc/spirv/frontend.hpp"
 #include "vita_shaderc/spirv/parser.hpp"
@@ -16,9 +19,34 @@ void translate(Result& r, const Options& o, Target target) {
     if (target == Target::Spirv) return;
     if (target == Target::Analysis) { r.report = spirv::report(m, o.name); return; }
     r.optimized = spirv::prepare(r.spirv, o.optimize, true);
-    spirv::Module p = spirv::parse(r.optimized);
-    for (spirv::Function& f : p.functions) spirv::analyze_control_flow(f);
-    const gxm::Metadata program = backend::translate(p, o);
+    // What pays depends on the shader, so the shortest of some translations wins.
+    gxm::Metadata program;
+    bool first = true;
+    std::string problem_of_first;
+    enum { None, Simple, Factors };
+    std::vector<std::vector<uint32_t>> known; // else a translation would come out the same again
+    for (int algebra : {Factors, Simple, None}) {
+        if (!o.optimize && algebra) continue;
+        spirv::Module p = spirv::parse(r.optimized);
+        for (spirv::Function& f : p.functions) spirv::analyze_control_flow(f);
+        if (algebra) spirv::simplify_algebra(p, algebra == Factors);
+        std::vector<uint32_t> text;
+        auto add = [&](const spirv::Instruction& i) { text.insert(text.end(), {uint32_t(i.op), i.id, uint32_t(i.ops.size())}); text.insert(text.end(), i.ops.begin(), i.ops.end()); };
+        for (const auto& c : p.constants) add(c.second);
+        for (const spirv::Function& f : p.functions) for (const spirv::Block& b : f.blocks) for (const spirv::Instruction& i : b.code) add(i);
+        if (std::find(known.begin(), known.end(), text) != known.end()) continue;
+        known.push_back(std::move(text));
+        bool folds = true; // there are constant words
+        for (bool fold : {true, false}) {
+            if (fold ? !o.optimize : o.optimize && !folds) continue;
+            try {
+                gxm::Metadata x = backend::translate(p, o, fold, fold ? &folds : nullptr);
+                if (first || x.primary.size() < program.primary.size() || (x.primary.size() == program.primary.size() && x.secondary.size() < program.secondary.size())) program = std::move(x);
+                first = false;
+            } catch (const Error& e) { problem_of_first = e.what(); }
+        }
+    }
+    if (first) throw Error(problem_of_first);
     for (const std::string& w : program.warnings) r.messages.push_back("warning: " + o.name + ": " + w);
     r.gxp = gxp::write(program);
     const std::string problem = gxp::validate(r.gxp);

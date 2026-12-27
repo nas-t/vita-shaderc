@@ -4,6 +4,7 @@
 // if their operands lie next to each other as well.
 #pragma once
 
+#include <array>
 #include <map>
 
 #include "vita_shaderc/usse/allocator.hpp"
@@ -69,18 +70,21 @@ public:
     usse::RegisterFile file;
     std::vector<usse::Instruction>* code = nullptr;
     bool secondary = false;   // write the secondary program
+    std::vector<usse::Instruction>* uniform_code = nullptr; // where uniform_pair may add something
     bool helpers = false;     // derivatives are needed
 
     void emit(usse::Instruction);
     int new_label() { return labels++; }
     void label(int);
     void branch(int predicate, int label);
+    int group = 0;      // number of the current operation with vectors
     bool apart = false; // the pixels of a quad may take different ways behind this block
 
     // Registers until release_scratch(); more than one start at an even number.
     Regs scratch(int count, int parity = -1);
     Regs row(int count, int parity = -1); // the same, but all of them are neighbours
     void release_scratch();
+    void forget_internal() { held.clear(); } // at the start of another program
     // Scratch registers with the same halves of pairs as d
     Regs like(const Regs& d);
 
@@ -113,6 +117,8 @@ public:
     Src to_float(const Src&, bool is_signed, const Reg* d = nullptr);
     Src to_integer(const Src&, const Reg* d = nullptr);          // of a number without a fraction
     Src unpack(const Src&, Part, int part, const Reg* d = nullptr);
+    void unpack_pair(Reg d, Reg s);                               // two 16-bit floats
+    void half_step(usse::Opcode, Reg d, Reg a, float k, Reg b);   // d = a * k + b, four 16-bit floats
     void pack(Reg d, const Src&, Part, int part);
 
     // Sets a predicate (0 to 3) to a condition; with `only_if` it stays false where it is false.
@@ -126,6 +132,8 @@ public:
     // Two operands in one pair of registers, if that is possible
     struct Pair { Reg r; usse::Lanes lanes = usse::Lanes::XX; bool neg = false, abs = false; };
     bool pair(const Src* s, int count, Pair&, bool signs);
+    bool uniform_pair(const Src*, Pair&);
+    std::map<std::array<uint64_t, 2>, Reg> uniform_pairs;
 
 private:
     int labels = 0;

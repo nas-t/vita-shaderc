@@ -12,7 +12,7 @@ namespace vsc::backend {
 
 using usse::Lanes;
 
-Generator::Generator(const Module& module, const Options& o, const Layout& l) : m(module), options(o), layout(l), f(module.main()), map(module), use(module, map) {
+Generator::Generator(const Module& module, const Options& o, const Layout& l) : m(module), options(o), layout(l), f(module.main()), map(module, l.fold), use(module, map) {
     fragment = m.stage == Stage::Fragment;
     loops = spirv::loops(f);
 }
@@ -244,6 +244,11 @@ void Generator::place_inputs() {
             for (int c = 0; c < 4; ++c) {
                 const Reg r{Bank::Primary, reg + c};
                 int end = -1;
+                if (int(t) == half_early) {
+                    for (const Instruction* i : early_textures[t].users) if (halves.count(i->id)) { half_places[i->id] = {Bank::Primary, reg}; if (c < 2) end = std::max(end, last_use(i->id)); }
+                    ends.push_back({r, end});
+                    continue;
+                }
                 for (const Instruction* i : early_textures[t].users) {
                     if (!use.needed(i->id, c)) continue;
                     places[{i->id, c}] = r;
@@ -270,7 +275,7 @@ void Generator::place_inputs() {
             if (more) it.components = (it.components + 1) & ~1;
             place(k, it.components);
             for (size_t t = 0; t < early_textures.size(); ++t) {
-                if (done[t] || early_textures[t].coordinates != int(k)) continue;
+                if (done[t] || early_textures[t].coordinates != int(k) || int(t) == half_early) continue;
                 it.unit = early_textures[t].unit;
                 it.coordinates = int(k);
                 it.cube = early_textures[t].cube;
@@ -279,13 +284,17 @@ void Generator::place_inputs() {
             }
             out.iterators.push_back(it);
         }
-        for (size_t t = 0; t < early_textures.size(); ++t) {
+        // One with 16 bits comes last.
+        std::vector<size_t> rest;
+        for (size_t t = 0; t < early_textures.size(); ++t) if (int(t) != half_early) rest.push_back(t);
+        if (half_early >= 0) rest.push_back(size_t(half_early));
+        for (size_t t : rest) {
             if (done[t]) continue;
             gxm::Iterator it;
             it.unit = early_textures[t].unit;
             it.coordinates = early_textures[t].coordinates;
             it.cube = early_textures[t].cube;
-            it.half = color_in_place;
+            it.half = color_in_place || int(t) == half_early;
             out.iterators.push_back(it);
             texture(t);
         }
@@ -449,6 +458,7 @@ Regs Generator::allocate(const Instruction& i, const std::vector<int>& lanes) {
     const Type& t = m.type(i.type);
     const int group = t.kind == Type::Vector ? t.count : t.kind == Type::Matrix ? m.type(t.element).count : 4;
     Regs r;
+    if (into_phi(i, lanes, r)) return r;
     for (size_t k = 0; k < lanes.size();) {
         size_t end = k;
         while (end < lanes.size() && lanes[end] / group == lanes[k] / group) ++end;
@@ -524,7 +534,11 @@ void Generator::run() {
     divergent = spirv::divergent_blocks(m, f);
     find_early_textures();
     use.demand();
+    find_constant_code();
+    use.uniform = std::move(constant_code);
+    constant_code.clear();
     use.fuse();
+    find_half_values();
     find_constant_code();
     use.find_ranges(constant_code);
     find_color_in_place();
@@ -547,6 +561,7 @@ void Generator::run() {
     e.file.reserve(Bank::Secondary, 0, e.data.base + layout.data_words);
 
     // Work that is the same for all vertices or pixels
+    if (layout.join_loads) find_neighbours();
     std::vector<const Instruction*> order;
     std::map<const Instruction*, int> number;
     for (const spirv::Block& b : f.blocks) for (const Instruction& i : b.code) if (constant_code.count(&i)) { number[&i] = int(order.size()); order.push_back(&i); }
@@ -557,16 +572,23 @@ void Generator::run() {
         operation(*order[k]);
         e.release_scratch();
         for (int w : needed_lanes(*order[k])) {
+            const Reg x = places.at({order[k]->id, w});
+            if (e.file.end_of(x) >= 0) continue; // a word that two loads share
             int last = int(k);
-            for (const Instruction* u : use.users(order[k]->id, w)) last = number.count(u) ? std::max(last, number[u]) : 1 << 30;
-            for (const Instruction* u : use.users(order[k]->id, w)) if (!number.count(u)) last = 1 << 30;
-            e.file.expire_at(places.at({order[k]->id, w}), last);
+            for (const auto& [key, place] : places) {
+                const Instruction* d = place == x ? map.definition(key.first) : nullptr;
+                if (!d || !number.count(d) || number[d] < int(k)) continue;
+                for (const Instruction* u : use.users(key.first, key.second)) last = std::max(last, number.count(u) ? number[u] : 1 << 30);
+            }
+            e.file.expire_at(x, last);
         }
     }
     find_reciprocals();
     e.file.forget_ends();
     e.secondary = false;
     e.code = &body;
+    e.forget_internal();
+    if (options.optimize && layout.hoist) e.uniform_code = &constant_body;
 
     // Results of vertex programs that are computed in place
     if (!fragment) {
@@ -664,6 +686,8 @@ void Generator::finish() {
         usse::remove_short_branches(body);
         if (body.size() != before) usse::simplify(body); // longer straight pieces
         if (fragment && options.half) usse::texture_to_output(body);
+        usse::join_tests(body);
+        if (out.phases == 2) usse::discard_early(body);
         merge_constants(body);
         targets.clear();
         for (const usse::Instruction& i : body) if (i.op == Opcode::Branch) targets.insert(i.imm);
@@ -681,22 +705,49 @@ void Generator::finish() {
     }
     auto complete = [&](std::vector<usse::Instruction>& c) {
         if (&c != &constant_body && fragment) usse::guide_helpers(c);
+        if (options.optimize) { usse::fold_unpacks(c); usse::join_tests(c); }
         if (options.schedule) usse::schedule(c);
+        if (&c != &constant_body && options.optimize && options.wide) usse::pair_up(c);
         usse::finish(c);
     };
-    std::vector<usse::Instruction> wide = body, early = body, half = body;
+    if (data_words() > layout.data_words) return; // this translation is repeated with more room
+    std::vector<usse::Instruction> wide = body, early = body, half = body, raw = body; // raw: in front of the scheduler
+    // Many orders only for the best one, and only if this translation is not repeated
+    const int effort = options.schedule && options.optimize && options.wide && data_words() <= layout.data_words ? 200 : 0;
+    auto search = [&]() {
+        if (!effort) return;
+        if (fragment) usse::guide_helpers(raw);
+        usse::fold_unpacks(raw);
+        usse::join_tests(raw);
+        usse::arrange(raw, effort);
+        usse::finish(raw);
+        if (raw.size() < body.size()) body = raw;
+    };
     complete(body);
     complete(constant_body);
     if (options.optimize && options.wide) {
         usse::widen(wide);
+        const std::vector<usse::Instruction> before = wide;
         complete(wide);
-        if (wide.size() < body.size()) body = wide;
-        if (std::count_if(early.begin(), early.end(), [](const usse::Instruction& i) { return i.op == Opcode::Sample; }) > 1 && usse::early_textures(early, 64)) {
+        if (wide.size() < body.size()) { body = wide; raw = before; }
+        if (std::count_if(early.begin(), early.end(), [](const usse::Instruction& i) { return i.op == Opcode::Sample; }) > 1 && usse::early_textures(early, 100)) {
             usse::widen(early);
+            const std::vector<usse::Instruction> before_early = early;
             complete(early);
-            if (early.size() < body.size()) body = early;
+            if (early.size() < body.size()) { body = early; raw = before_early; }
         }
     }
+    bool texel_half = false;
+    if (options.optimize && options.wide && options.half && fragment) {
+        std::vector<usse::Instruction> direct = raw;
+        bool texel = false;
+        if (usse::output_steps(direct, last_texture, texel)) {
+            const std::vector<usse::Instruction> before = direct;
+            complete(direct);
+            if (direct.size() < body.size()) { body = direct; raw = before; texel_half = texel; }
+        }
+    }
+    search();
     if (options.optimize && options.half && fragment && out.phases == 1) {
         auto constant = [&](float v) { const uint32_t h = half_bits(v); return e.literal(h | h << 16); };
         bool early_half = false;
@@ -706,11 +757,15 @@ void Generator::finish() {
             auto work = [](const std::vector<usse::Instruction>& c) { return std::count_if(c.begin(), c.end(), [](const usse::Instruction& i) { return i.op != Opcode::Wait; }); };
             if (work(half) <= work(body)) {
                 body = half;
-                if (early_half) out.iterators.back().half = true;
+                texel_half = early_half;
             }
         }
     }
-    if (options.optimize) usse::close_gaps(body);
+    if (texel_half) out.iterators.back().half = true;
+    if (options.optimize) {
+        usse::share_places(body, e.file.top(Bank::Primary));
+        usse::close_gaps(body);
+    }
     for (std::vector<usse::Instruction>* c : {&constant_body, &body}) {
         const std::string problem = usse::validate(*c);
         if (!problem.empty()) throw Error("internal error: " + problem);
@@ -730,13 +785,14 @@ void Generator::finish() {
         const usse::Effects x = usse::effects(i);
         for (const std::vector<int>* l : {&x.reads, &x.writes}) for (int u : *l) if (u < 256) out.temporaries = std::max(out.temporaries, u + 1);
         // Pairs count as a whole.
-        if (i.op < Opcode::Mov || i.op == Opcode::PackHalf || i.op == Opcode::LoadInternal || i.op == Opcode::Test) out.temporaries = (out.temporaries + 1) & ~1;
+        if (i.op < Opcode::Mov || i.op == Opcode::PackHalf || i.op == Opcode::LoadInternal || i.op == Opcode::Dual || i.op == Opcode::Test) out.temporaries = (out.temporaries + 1) & ~1;
     }
     for (const usse::Instruction& i : body)
         for (const Reg& r : {i.d, i.s[0].r, i.s[1].r, i.s[2].r}) if (r.valid() && r.bank == Bank::Temp && r.n >= out.temporaries) throw Error("internal error: temporary " + std::to_string(r.n) + " of " + std::to_string(out.temporaries));
     out.secondary = usse::encode(constant_body);
     out.primary = usse::encode(body);
     out.primary_attributes = std::max(e.file.top(Bank::Primary), fragment ? 2 : 0);
+    for (const usse::Instruction& i : body) if (i.larger.bank == Bank::Primary && i.larger.valid()) out.primary_attributes = std::max(out.primary_attributes, (i.larger.n | 1) + 1); // a whole pair
     out.data_base = e.data.base;
     out.data_words = e.data.used;
     out.secondary_attributes = std::max(e.data.used ? e.data.base + e.data.used : out.register_words, e.file.top(Bank::Secondary) > e.data.base + layout.data_words ? e.file.top(Bank::Secondary) : 0);
@@ -744,7 +800,7 @@ void Generator::finish() {
     out.samplers = e.data.samplers;
 }
 
-gxm::Metadata translate(const Module& m, const Options& o) {
+gxm::Metadata translate(const Module& m, const Options& o, bool fold, bool* folds) {
     const std::vector<std::string> bad = spirv::unsupported(m);
     if (!bad.empty()) {
         std::string all;
@@ -756,13 +812,17 @@ gxm::Metadata translate(const Module& m, const Options& o) {
         for (int words : {100, 84, 68, 52, 36, 20, 8, 0}) {
             Layout l;
             l.uniform_words = words;
+            l.fold = fold;
             l.hoist = attempt < 2;
             l.hoist_loads = attempt < 1;
+            l.join_loads = attempt < 1;
+            l.half_values = attempt < 1;
             if (attempt == 3) l.early_textures = 0;
             for (int round = 0; round < 12; ++round) {
                 Generator g(m, o, l);
                 try {
                     g.run();
+                    if (folds) *folds = g.folds();
                     if (g.data_words() <= l.data_words) return std::move(g.out);
                 } catch (const usse::OutOfRegisters& e) {
                     reason = e.what;

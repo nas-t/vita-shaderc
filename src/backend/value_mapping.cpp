@@ -10,7 +10,7 @@ Word Word::constant(float f) { return constant(as_bits(f)); }
 
 bool in_buffer(spv::StorageClass s) { return s == spv::StorageClassUniform || s == spv::StorageClassPushConstant; }
 
-ValueMap::ValueMap(const Module& module) : m(module) {
+ValueMap::ValueMap(const Module& module, bool fold_words) : m(module), folded(fold_words) {
     for (const Instruction& v : m.variables) definitions[v.id] = &v;
     for (const spirv::Block& b : m.main().blocks) for (const Instruction& i : b.code) if (i.id) definitions[i.id] = &i;
 }
@@ -72,9 +72,26 @@ const Words& ValueMap::of(Id id) {
         const Instruction* i = definition(id);
         if (!i) throw Error("SPIR-V: %" + std::to_string(id) + " has no value");
         if (is_alias(*i)) r = compute(*i);
-        else for (int k = 0, n = m.words(i->type); k < n; ++k) r.push_back(Word::value(id, k));
+        else { for (int k = 0, n = m.words(i->type); k < n; ++k) r.push_back(Word::value(id, k)); if (folded) fold(*i, r); }
     }
     return known[id] = std::move(r);
+}
+
+// Single words of sums and products that are constant, or the same as an operand
+void ValueMap::fold(const Instruction& i, Words& r) {
+    if (i.op != spv::OpFAdd && i.op != spv::OpFSub && i.op != spv::OpFMul && i.op != spv::OpVectorTimesScalar) return;
+    const Words x = of(i.ops[0]), y = of(i.ops[1]);
+    for (size_t k = 0; k < r.size(); ++k) {
+        Word a = x[k], b = y[i.op == spv::OpVectorTimesScalar ? 0 : k];
+        const bool sum = i.op == spv::OpFAdd || i.op == spv::OpFSub;
+        if (i.op == spv::OpFSub) { if (b.kind == Word::Constant) b.bits ^= 0x80000000u; else b.neg = !b.neg; }
+        if (a.kind == Word::Constant) std::swap(a, b);
+        if (b.kind != Word::Constant) continue;
+        if (a.kind == Word::Constant) {
+            const float f = sum ? as_float(a.bits) + as_float(b.bits) : as_float(a.bits) * as_float(b.bits);
+            if (f == f) { r[k] = Word::constant(f); folds = true; } // the hardware decides about infinity minus infinity
+        } else if (a.kind == Word::Value && (sum ? as_float(b.bits) == 0 : as_float(b.bits) == 1)) { r[k] = a; folds = true; }
+    }
 }
 
 Words ValueMap::compute(const Instruction& i) {
@@ -192,7 +209,22 @@ Pointer ValueMap::pointer(Id id) {
                 const int at = int(m.constant_bits(index));
                 if (at < 0 || (t.count && at >= t.count)) throw Error("the index " + std::to_string(at) + " is outside of an array with " + std::to_string(t.count) + " elements");
                 p.offset += at * stride;
-            } else p.dynamic.push_back({of(index).at(0), stride, t.count});
+            } else {
+                Word w = of(index).at(0);
+                // Constant parts of the index become part of the offset, factors part of the stride.
+                while (buffer && w.kind == Word::Value && !w.neg && !w.abs) {
+                    const Instruction* d = definition(w.id);
+                    if (!d || (d->op != spv::OpIAdd && d->op != spv::OpIMul)) break;
+                    Word a = of(d->ops[0]).at(size_t(w.index)), b = of(d->ops[1]).at(size_t(w.index));
+                    if (a.kind == Word::Constant) std::swap(a, b);
+                    if (b.kind != Word::Constant || a.kind != Word::Value || !b.bits || b.bits > 0xffff) break;
+                    const int64_t bytes = int64_t(b.bits) * stride;
+                    if (bytes > 0xffff || (d->op == spv::OpIAdd && p.offset + bytes > 0xffff)) break;
+                    if (d->op == spv::OpIAdd) p.offset += int(bytes); else stride = int(bytes);
+                    w = a;
+                }
+                p.dynamic.push_back({w, stride, t.count});
+            }
             p.type = t.element;
         }
     } else throw Error(std::string("a pointer from ") + spirv::op_name(i->op) + " is not supported");

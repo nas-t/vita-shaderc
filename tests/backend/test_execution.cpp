@@ -48,6 +48,7 @@ TEST(backend, "textures") { check("textures"); }
 TEST(backend, "derivatives and built-in inputs") { check("derivatives and built-in inputs"); }
 TEST(backend, "discard and depth") { check("discard and depth"); }
 TEST(backend, "joined steps") { check("joined steps"); }
+TEST(backend, "3D") { check("3D"); }
 TEST(backend, "vertex programs") { check("vertex programs"); }
 
 // Whole files: those of the time measurement and those in the folder that the

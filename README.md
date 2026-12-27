@@ -52,7 +52,7 @@ with a different meaning gives a warning (see `docs/spirv-support.md`).
 
 ## Tests
 
-`tests/` holds unit tests and about 400 shaders. Each shader is executed twice: its SPIR-V by an
+`tests/` holds unit tests and more than 500 shaders. Each shader is executed twice: its SPIR-V by an
 interpreter, its GXP by a software model of the USSE. The results must agree.
 
 `hardware-tests/` runs the same shaders on a real console and compares the pixels:

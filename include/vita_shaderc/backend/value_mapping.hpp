@@ -49,7 +49,9 @@ uint32_t as_bits(float);
 
 class ValueMap {
 public:
-    explicit ValueMap(const Module&);
+    // folded: single words of vectors that are constant need no instruction
+    explicit ValueMap(const Module&, bool folded = false);
+    bool folds = false; // there were such words
 
     // The variable is read once and never changes, so loads need no copy.
     // Set by the translator before the first use.
@@ -68,10 +70,12 @@ public:
 
 private:
     const Module& m;
+    bool folded;
     std::map<Id, const Instruction*> definitions;
     std::map<Id, Words> known;
     std::map<Id, Pointer> pointers;
     Words compute(const Instruction&);
+    void fold(const Instruction&, Words&);
     Words constant(Id);
     void layout(Id type, int offset, int stride, bool row_major, std::vector<int>&) const;
 };

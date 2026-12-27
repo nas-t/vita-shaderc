@@ -164,6 +164,7 @@ void Generator::sample(const Instruction& i, const Regs& d) {
     usse::Instruction t;
     t.op = Opcode::Sample;
     t.dims = dims;
+    t.half = halves.count(i.id) != 0;
     Src lod;
     const uint32_t mask = i.ops.size() > 2 ? i.ops[2] : 0;
     if (mask & ~uint32_t(spv::ImageOperandsBiasMask | spv::ImageOperandsLodMask | spv::ImageOperandsGradMask))
@@ -228,21 +229,94 @@ void Generator::gather(const Instruction& i, const std::vector<int>& lanes, cons
     e.move(d, v);
 }
 
+// Reads of uniforms in one block that lie side by side and have the same variable
+// indices. One instruction can read 16 words.
+void Generator::find_neighbours() {
+    struct Part { const Instruction* load; int first, last; };
+    for (const spirv::Block& b : f.blocks) {
+        std::vector<std::pair<Pointer, std::vector<Part>>> groups[2];
+        for (const Instruction& i : b.code) {
+            if (i.op != spv::OpLoad || !use.needed(i) || map.is_alias(i)) continue;
+            const Pointer p = map.pointer(i.ops[0]);
+            const std::vector<int> lanes = needed_lanes(i);
+            if (!in_buffer(map.storage(p.variable)) || lanes.empty()) continue;
+            const std::vector<int> at = map.layout(p);
+            Part part{&i, 1 << 30, 0};
+            for (int l : lanes) { part.first = std::min(part.first, at[size_t(l)] / 4); part.last = std::max(part.last, at[size_t(l)] / 4); }
+            auto& list = groups[constant_code.count(&i)];
+            auto g = std::find_if(list.begin(), list.end(), [&](const auto& x) {
+                bool same = x.first.variable == p.variable && x.first.dynamic.size() == p.dynamic.size();
+                for (size_t k = 0; same && k < p.dynamic.size(); ++k) same = x.first.dynamic[k].value == p.dynamic[k].value && x.first.dynamic[k].stride == p.dynamic[k].stride;
+                return same;
+            });
+            if (g == list.end()) { list.push_back({p, {}}); g = list.end() - 1; }
+            g->second.push_back(part);
+        }
+        for (auto& list : groups) for (auto& g : list) {
+            std::vector<Part>& parts = g.second;
+            std::stable_sort(parts.begin(), parts.end(), [](const Part& x, const Part& y) { return x.first < y.first; });
+            for (size_t k = 0; k < parts.size();) {
+                const int first = parts[k].first & ~1;
+                int last = parts[k].last;
+                size_t end = k + 1;
+                while (end < parts.size() && parts[end].first <= last + 3 && std::max(last, parts[end].last) - first < 16) last = std::max(last, parts[end++].last);
+                if (end - k > 1) {
+                    std::vector<const Instruction*> loads;
+                    for (size_t q = k; q < end; ++q) loads.push_back(parts[q].load);
+                    for (const Instruction* l : loads) neighbours[l] = {loads, first, last - first + 1};
+                }
+                k = end;
+            }
+        }
+    }
+}
+
+// The first one of such a group reads the words of all.
+bool Generator::load_neighbours(const Instruction& i) {
+    const auto n = neighbours.find(&i);
+    if (n == neighbours.end()) return false;
+    if (joined.count(&i)) return true;
+    const Regs s = e.row(n->second.words);
+    e.release_scratch();
+    std::map<int, int> last;
+    for (const Instruction* l : n->second.loads) {
+        joined.insert(l);
+        const std::vector<int> at = map.layout(map.pointer(l->ops[0]));
+        for (int w : needed_lanes(*l)) {
+            const Reg x = s[size_t(at[size_t(w)] / 4 - n->second.first)];
+            const int end = e.secondary ? 0 : use.range(l->id, w).last;
+            const auto known = last.emplace(x.n, end); // two loads may want the same word
+            if (known.second) {
+                e.file.reserve(x.bank, x.n, 1);
+                if (!e.secondary) e.file.expire_at(x, end);
+            } else if (!e.secondary) e.file.extend(x, end);
+            places[{l->id, w}] = x;
+        }
+    }
+    fetch(map.pointer(i.ops[0]), n->second.first, n->second.words, s[0]);
+    return true;
+}
+
 // Reads words of a uniform buffer.
 void Generator::fetch(const Pointer& p, const std::vector<int>& lanes, const Regs& d) {
-    const int number = out.uniforms.buffer(p.variable)->number;
-    const int slot = int(std::find(out.buffers.begin(), out.buffers.end(), number) - out.buffers.begin());
     const std::vector<int> at = map.layout(p);
     for (size_t k = 0; k < lanes.size();) {
         size_t n = 1;
         while (k + n < lanes.size() && n < 16 && at[size_t(lanes[k + n])] == at[size_t(lanes[k])] + 4 * int(n) && d[k + n] == Reg{d[k].bank, d[k].n + int(n)}) ++n;
-        int word = at[size_t(lanes[k])] / 4;
+        fetch(p, at[size_t(lanes[k])] / 4, int(n), d[k]);
+        k += n;
+    }
+}
+void Generator::fetch(const Pointer& p, int word, int n, Reg d) {
+    const int number = out.uniforms.buffer(p.variable)->number;
+    const int slot = int(std::find(out.buffers.begin(), out.buffers.end(), number) - out.buffers.begin());
+    {
         if (number == gxm::default_buffer) word -= out.register_words;
         if (word > 16383) throw Error("not supported: uniform buffers with more than 64 KiB");
         usse::Instruction i;
         i.op = Opcode::Fetch;
-        i.d = d[k];
-        i.imm = int(n);
+        i.d = d;
+        i.imm = n;
         i.s[0].r = {Bank::Secondary, e.data.base + slot};
         if (p.dynamic.empty() && word < 128) i.s[1].r = {Bank::Immediate, word};
         else {
@@ -260,7 +334,6 @@ void Generator::fetch(const Pointer& p, const std::vector<int>& lanes, const Reg
             i.s[1].r = offset;
         }
         e.emit(i);
-        k += n;
     }
 }
 
@@ -348,6 +421,7 @@ void Generator::operation(const Instruction& i) {
     if (map.is_alias(i)) return;
     std::vector<int> lanes = needed_lanes(i);
     if (lanes.empty()) return;
+    if (half_operation(i)) return;
     if (i.op >= spv::OpImageSampleImplicitLod && i.op <= spv::OpImageSampleProjExplicitLod) {
         // All four words arrive, also those that nobody reads.
         const Regs s = e.scratch(4);
@@ -360,6 +434,7 @@ void Generator::operation(const Instruction& i) {
         sample(i, s);
         return;
     }
+    if (i.op == spv::OpLoad && load_neighbours(i)) return;
     const Regs d = allocate(i, lanes);
     if (i.op == spv::OpLoad) load(i, lanes, d);
     else if (i.op == spv::OpImageGather) gather(i, lanes, d);
@@ -479,6 +554,21 @@ void Generator::arithmetic(const Instruction& i, const std::vector<int>& lanes, 
     case spv::OpMatrixTimesVector: {
         const int rows = m.words(i.type);
         const Vec v = sources(i.ops[1]);
+        // A column that is only added comes first and needs no product.
+        size_t alone = 0;
+        while (alone < v.size() && !(v[alone].constant && v[alone].bits == as_bits(1.0f))) ++alone;
+        if (alone < v.size() && v.size() > 1) {
+            const Regs t = d[0].bank == Bank::Output ? e.like(d) : d;
+            Vec sum = column(i.ops[0], int(alone) * rows);
+            size_t left = v.size() - 1;
+            for (size_t k = v.size(); k-- > 0;) {
+                if (k == alone) continue;
+                const Regs& to = --left ? t : d;
+                e.mad(column(i.ops[0], int(k) * rows), Vec(n, v[k]), sum, &to);
+                sum = registers(t);
+            }
+            break;
+        }
         accumulate(int(v.size()), [&](int k) { return column(i.ops[0], k * rows); }, [&](int k) { return Vec(n, v[size_t(k)]); });
         break;
     }
@@ -587,8 +677,18 @@ void Generator::arithmetic(const Instruction& i, const std::vector<int>& lanes, 
     }
     case spv::OpConvertSToF: per_lane([&](Src x, Src, const Reg* r) { e.to_float(x, true, r); }); break;
     case spv::OpConvertUToF: per_lane([&](Src x, Src, const Reg* r) { e.to_float(x, false, r); }); break;
-    case spv::OpConvertFToS: { const Vec t = truncate(a(0)); for (size_t k = 0; k < n; ++k) e.to_integer(t[k], &d[k]); break; }
-    case spv::OpConvertFToU: { const Vec t = e.floor(a(0)); for (size_t k = 0; k < n; ++k) e.to_integer(t[k], &d[k]); break; }
+    case spv::OpConvertFToS: case spv::OpConvertFToU: {
+        // Array indices need only 16 bits, and one instruction makes them. Measured: it does not cut
+        // fractions off. Below zero only numbers above -1 are allowed, and they become 0.
+        const Vec x = a(0);
+        for (size_t k = 0; k < n; ++k) {
+            const auto& users = use.users(i.id, lanes[k]);
+            const bool index = !users.empty() && std::all_of(users.begin(), users.end(), [&](const Instruction* u) { return u->op == spv::OpLoad && in_buffer(map.storage(map.pointer(u->ops[0]).variable)); });
+            if (index) e.pack(d[k], e.floor(magnitude({x[k]}))[0], Part::S16, 0);
+            else e.to_integer((i.op == spv::OpConvertFToS ? truncate({x[k]}) : e.floor({x[k]}))[0], &d[k]);
+        }
+        break;
+    }
     case spv::OpIAdd: per_lane([&](Src x, Src y, const Reg* r) { e.integer_add(x, y, r); }); break;
     case spv::OpISub: per_lane([&](Src x, Src y, const Reg* r) { e.integer_sub(x, y, r); }); break;
     case spv::OpSNegate: per_lane([&](Src x, Src, const Reg* r) { e.integer_sub(Src::raw(0), x, r); }); break;
