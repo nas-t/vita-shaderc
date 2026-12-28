@@ -53,7 +53,8 @@ std::string compare(const std::string& glsl, Stage stage, const Run& run) {
     vm::Program p;
     std::string error;
     if (!vm::parse(r.gxp.data(), r.gxp.size(), p, error)) return "GXP: " + error;
-    for (uint32_t seed = 0; seed < run.seeds; ++seed) {
+    // Scenes that discard the pixel say nothing about its colour, so there are more of them then.
+    for (uint32_t seed = 0, seen = 0; seen < run.seeds && seed < 40 * run.seeds; ++seed) {
         Scene scene(r.spirv, seed);
         scene.front = seed & 1;
         if (seed >= 3) scene.spread = 40; // the pixels of a quad take different ways
@@ -78,6 +79,7 @@ std::string compare(const std::string& glsl, Stage stage, const Run& run) {
             if (!same) return s.str() + "at the edge of a triangle the result is different";
         }
         if (x.killed) continue;
+        ++seen;
         if (y.unset) return s.str() + "the program reads a register that nothing has written";
         for (const gxm::Output& q : interface.outputs) {
             std::vector<float> have;

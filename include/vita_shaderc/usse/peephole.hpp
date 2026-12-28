@@ -38,7 +38,7 @@ bool half_sums(std::vector<Instruction>&, const std::function<Reg(float)>& half_
 void close_gaps(std::vector<Instruction>&);
 // Gives the temporaries new places in a finished program, so that it needs fewer.
 // They may also use the first `primary` primary attributes after the last use of those.
-void share_places(std::vector<Instruction>&, int primary);
+int share_places(std::vector<Instruction>&, int primary);
 // Joins two independent operations to one instruction (dual.cpp). Runs behind the scheduler.
 void pair_up(std::vector<Instruction>&);
 // schedule() and pair_up(), and then up to `effort` other orders for every piece (ordering.cpp)

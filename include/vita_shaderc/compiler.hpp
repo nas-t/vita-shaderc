@@ -26,6 +26,7 @@ struct Options {
     bool optimize = true;                  // SPIRV-Tools passes that are not required
     bool wide = true;                      // arithmetic with up to four numbers at once
     bool half = true;                      // textures write 16-bit colours straight to the output
+    bool mediump = true;                   // mediump arithmetic with 16 bits
     bool schedule = true;                  // reorder instructions
 };
 

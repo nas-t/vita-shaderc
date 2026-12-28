@@ -40,6 +40,7 @@ private:
     std::set<Id> factor_of;            // used by products
     std::vector<Instruction> out;      // the block that is being rewritten
     int here = 0;
+    bool relaxed = false;              // the instruction that is being replaced
 
     void index() {
         defined.clear();
@@ -59,7 +60,8 @@ private:
             here = int(b);
             out.clear();
             const std::vector<Instruction> code = f.blocks[b].code;
-            for (const Instruction& i : code) g(i);
+            for (const Instruction& i : code) { relaxed = i.id && m.has(i.id, spv::DecorationRelaxedPrecision); g(i); }
+            relaxed = false;
             f.blocks[b].code = out;
         }
         index();
@@ -73,6 +75,7 @@ private:
         i.id = id ? id : m.bound++;
         i.ops = std::move(ops);
         m.value_type[i.id] = type;
+        if (relaxed && !id) m.decorations[i.id][spv::DecorationRelaxedPrecision];
         defined[i.id] = i;
         block[i.id] = here;
         out.push_back(i);
@@ -138,6 +141,15 @@ private:
         if (i.op == spv::OpFDiv && !precise(i.id)) {
             // a / sqrt(x) needs one step less with the reciprocal root.
             const Instruction* d = definition(i.ops[1]);
+            // A vector by a number
+            if (d && d->op == spv::OpCompositeConstruct && m.type(i.type).kind == Type::Vector && int(d->ops.size()) == m.type(i.type).count && std::all_of(d->ops.begin(), d->ops.end(), [&](Id x) { return x == d->ops[0]; })) {
+                const Instruction* root = definition(d->ops[0]);
+                if (root && root->op == spv::OpExtInst && root->ops[0] == m.glsl && root->ops[1] == GLSLstd450Sqrt && !precise(d->ops[0])) {
+                    const Id x = root->ops[2], number = m.type(i.type).element;
+                    emit(spv::OpVectorTimesScalar, i.type, {i.ops[0], emit(spv::OpExtInst, number, {m.glsl, uint32_t(GLSLstd450InverseSqrt), x})}, i.id);
+                    return;
+                }
+            }
             if (d && d->op == spv::OpExtInst && d->ops[0] == m.glsl && d->ops[1] == GLSLstd450Sqrt && !precise(i.ops[1])) {
                 const Id one_id = m.type_of(i.ops[0]).kind == Type::Vector ? 0 : one(i.type), x = d->ops[2];
                 if (i.ops[0] == one_id) emit(spv::OpExtInst, i.type, {m.glsl, uint32_t(GLSLstd450InverseSqrt), x}, i.id);
@@ -384,6 +396,310 @@ bool simplify_algebra(Module& m, bool factors) {
         for (size_t b = 0; b < before.size() && !changed; ++b)
             changed = !std::equal(before[b].code.begin(), before[b].code.end(), f.blocks[b].code.begin(), f.blocks[b].code.end(), [](const Instruction& x, const Instruction& y) { return x.op == y.op && x.id == y.id && x.ops == y.ops; });
     }
+    return changed;
+}
+
+void order_discards(Module& m) {
+    for (Function& f : m.functions) {
+        if (f.id != m.entry) continue;
+        for (Block& b : f.blocks) {
+            if (b.code.empty() || b.code.back().op != spv::OpBranchConditional) continue;
+            const Instruction& end = b.code.back();
+            const auto discards = [&](size_t k) { const auto t = f.index.find(end.ops[k]); return t != f.index.end() && only_discards(f.blocks[size_t(t->second)]); };
+            if (discards(1) == discards(2)) continue;
+            // Without writes to memory the order of the others is free.
+            const auto stays = [](const Instruction& i) { return i.op == spv::OpPhi || i.op == spv::OpVariable; };
+            if (std::any_of(b.code.begin(), b.code.end() - 1, [](const Instruction& i) { return !i.id || i.op == spv::OpFunctionCall; })) continue;
+            std::set<Id> wanted{end.ops[0]};
+            std::vector<char> first(b.code.size());
+            for (size_t k = b.code.size() - 1; k-- > 0;) {
+                const Instruction& i = b.code[k];
+                if (!wanted.count(i.id) && !stays(i)) continue;
+                first[k] = 1;
+                if (!stays(i)) wanted.insert(i.ops.begin(), i.ops.end()); // numbers among them only take too much along
+            }
+            std::vector<Instruction> code;
+            for (const char now : {1, 0}) for (size_t k = 0; k < b.code.size(); ++k) if (first[k] == now) code.push_back(b.code[k]);
+            b.code = std::move(code);
+        }
+    }
+}
+
+void order_color(Module& m) {
+    if (m.stage != Stage::Fragment) return;
+    for (Function& f : m.functions) {
+        std::map<Id, std::vector<Instruction>> users;
+        for (const Block& b : f.blocks) for (const Instruction& i : b.code) for_each_id(i, [&](Id id, size_t) { if (users[id].empty() || users[id].back().id != i.id || !i.id) users[id].push_back(i); });
+        // Do these lanes of a value only go to outputs, through instructions that just rearrange them?
+        auto only_stored = [&](auto& self, Id id, unsigned lanes, int depth) -> bool {
+            if (!lanes) return true;
+            if (depth > 12) return false;
+            const int width = m.words(m.value_type.at(id));
+            for (const Instruction& u : users[id]) {
+                unsigned to = 0;
+                switch (u.op) {
+                case spv::OpStore: if (u.ops[1] != id || m.type_of(u.ops[0]).storage != spv::StorageClassOutput) return false; continue;
+                case spv::OpCompositeConstruct: {
+                    if (m.type(u.type).kind != Type::Vector) return false;
+                    int at = 0;
+                    for (const uint32_t x : u.ops) { if (x == id) to |= lanes << at; at += m.words(m.value_type.at(x)); }
+                    break;
+                }
+                case spv::OpVectorShuffle: {
+                    const uint32_t first = uint32_t(m.words(m.value_type.at(u.ops[0])));
+                    for (size_t k = 2; k < u.ops.size(); ++k) {
+                        const uint32_t l = u.ops[k];
+                        if (l == 0xffffffffu) continue;
+                        const Id from = l < first ? u.ops[0] : u.ops[1];
+                        if (from == id && (lanes >> (l < first ? l : l - first) & 1)) to |= 1u << (k - 2);
+                    }
+                    break;
+                }
+                case spv::OpCompositeExtract: if (width == 1 || u.ops.size() != 2) return false; to = lanes >> u.ops[1] & 1; break;
+                case spv::OpCompositeInsert:
+                    if (u.ops.size() != 3 || m.type(u.type).kind != Type::Vector) return false;
+                    if (u.ops[0] == id) to |= 1u << u.ops[2];
+                    if (u.ops[1] == id) to |= lanes & ~(1u << u.ops[2]);
+                    break;
+                default: return false;
+                }
+                if (!self(self, u.id, to, depth + 1)) return false;
+            }
+            return true;
+        };
+        for (Block& b : f.blocks) {
+            if (b.code.empty() || b.code.back().op != spv::OpReturn) continue;
+            std::vector<Instruction> code, late;
+            for (const Instruction& i : b.code) {
+                const bool calculates = i.op == spv::OpFAdd || i.op == spv::OpFSub || i.op == spv::OpFMul || i.op == spv::OpExtInst;
+                if (calculates && m.type(i.type).kind == Type::Float && m.has(i.id, spv::DecorationRelaxedPrecision) && only_stored(only_stored, i.id, 1, 0)) late.push_back(i);
+                else code.push_back(i);
+            }
+            // The backend does not mind that those who rearrange them stand in front.
+            size_t at = code.size() - 1;
+            while (at > 0 && code[at - 1].op == spv::OpStore) --at;
+            code.insert(code.begin() + long(at), late.begin(), late.end());
+            b.code = std::move(code);
+        }
+    }
+}
+
+// ---- a && b and a || b ----
+
+namespace {
+bool cheap(const Instruction& i) {
+    return (i.op >= spv::OpLogicalEqual && i.op <= spv::OpFUnordGreaterThanEqual) || i.op == spv::OpCompositeExtract || i.op == spv::OpAccessChain || i.op == spv::OpLoad;
+}
+bool join_condition(Function& f) {
+    std::map<Id, const Instruction*> defined;
+    std::map<Id, int> entries, merges, at;
+    for (size_t k = 0; k < f.blocks.size(); ++k) {
+        const Block& b = f.blocks[k];
+        at[b.label] = int(k);
+        for (const Instruction& i : b.code) if (i.id) defined[i.id] = &i;
+        const Instruction& end = b.code.back();
+        if (end.op == spv::OpBranch) ++entries[end.ops[0]];
+        else if (end.op == spv::OpBranchConditional) { ++entries[end.ops[1]]; ++entries[end.ops[2]]; }
+        else if (end.op == spv::OpSwitch) return false;
+        for (Id x : {b.merge, b.continue_target}) if (x) ++merges[x];
+    }
+    for (size_t h = 0; h < f.blocks.size(); ++h) {
+        Block& head = f.blocks[h];
+        const Instruction end = head.code.back();
+        // A block that only follows this one belongs to it.
+        if (end.op == spv::OpBranch && !head.merge && !head.continue_target && at.count(end.ops[0]) && entries[end.ops[0]] == 1 && !merges[end.ops[0]]) {
+            const Id behind = end.ops[0];
+            Block& next = f.blocks[size_t(at[behind])];
+            if (behind != head.label && next.code[0].op != spv::OpPhi) {
+                head.code.pop_back();
+                head.code.insert(head.code.end(), next.code.begin(), next.code.end());
+                head.merge = next.merge;
+                head.continue_target = next.continue_target;
+                const Id label = head.label;
+                for (Block& b : f.blocks) for (Instruction& i : b.code) if (i.op == spv::OpPhi) for (size_t q = 1; q < i.ops.size(); q += 2) if (i.ops[q] == behind) i.ops[q] = label;
+                f.blocks.erase(f.blocks.begin() + at[behind]);
+                return true;
+            }
+        }
+        if (end.op != spv::OpBranchConditional || !head.merge || head.continue_target) continue;
+        const Id behind = head.merge;
+        const bool first = end.ops[2] == behind;
+        const Id inner = end.ops[first ? 1 : 2];
+        if ((!first && end.ops[1] != behind) || inner == behind || !at.count(inner) || !at.count(behind)) continue;
+        Block& way = f.blocks[size_t(at[inner])];
+        Block& next = f.blocks[size_t(at[behind])];
+        if (entries[inner] != 1 || entries[behind] != 2 || merges[inner] || merges[behind] != 1 || way.merge) continue;
+        if (way.code.size() > 6 || way.code.back().op != spv::OpBranch || way.code.back().ops[0] != behind) continue;
+        if (!std::all_of(way.code.begin(), way.code.end() - 1, cheap)) continue;
+        // The way through `inner` is taken if `base` has the value `sense`.
+        Id base = end.ops[0];
+        bool sense = first;
+        while (defined.count(base) && defined[base]->op == spv::OpLogicalNot) { base = defined[base]->ops[0]; sense = !sense; }
+        std::vector<Instruction> joined;
+        bool ok = true;
+        for (const Instruction& i : next.code) {
+            if (i.op != spv::OpPhi) break;
+            const size_t mine = i.ops[1] == head.label ? 0 : 2;
+            if (i.ops.size() != 4 || i.ops[mine] != base || i.ops[mine + 1] != head.label || i.ops[3 - mine] != inner) { ok = false; break; }
+            Instruction j;
+            j.op = sense ? spv::OpLogicalAnd : spv::OpLogicalOr;
+            j.type = i.type;
+            j.id = i.id;
+            j.ops = {base, i.ops[2 - mine]};
+            joined.push_back(j);
+        }
+        if (!ok || joined.empty()) continue;
+        head.code.pop_back();
+        head.code.insert(head.code.end(), way.code.begin(), way.code.end() - 1);
+        head.code.insert(head.code.end(), joined.begin(), joined.end());
+        head.code.insert(head.code.end(), next.code.begin() + long(joined.size()), next.code.end());
+        head.merge = next.merge;
+        head.continue_target = next.continue_target;
+        const Id label = head.label;
+        for (Block& b : f.blocks) for (Instruction& i : b.code) if (i.op == spv::OpPhi) for (size_t q = 1; q < i.ops.size(); q += 2) if (i.ops[q] == behind) i.ops[q] = label;
+        std::vector<Block> rest;
+        for (Block& b : f.blocks) if (b.label != inner && b.label != behind) rest.push_back(std::move(b));
+        f.blocks = std::move(rest);
+        return true;
+    }
+    return false;
+}
+} // namespace
+
+void join_conditions(Module& m) {
+    for (Function& f : m.functions) while (join_condition(f)) {}
+}
+
+// ---- the same steps for the colour and for alpha ----
+
+namespace {
+struct AlphaJoiner {
+    Module& m;
+    std::vector<Instruction>& code;
+    Id four = 0;
+    std::map<Id, size_t> at;
+
+    struct Origin { Id id = 0; int lane = 0; bool uniform = false; };
+    const Instruction* definition(Id id) const { const auto d = at.find(id); return d == at.end() ? nullptr : &code[d->second]; }
+    Origin origin(Id id, int l) const {
+        for (int depth = 0; depth < 40; ++depth) {
+            if (m.is_constant(id)) return {id, l, true};
+            const Instruction* d = definition(id);
+            if (!d) return {id, l, false};
+            if (d->op == spv::OpVectorShuffle) {
+                const int first = m.words(m.value_type.at(d->ops[0]));
+                const int x = int(d->ops[size_t(l) + 2]);
+                if (x < 0) return {};
+                id = d->ops[x < first ? 0 : 1];
+                l = x < first ? x : x - first;
+            } else if (d->op == spv::OpCompositeExtract && d->ops.size() == 2) { id = d->ops[0]; l = int(d->ops[1]); }
+            else if (d->op == spv::OpCompositeConstruct) {
+                size_t part = 0;
+                while (l >= m.words(m.value_type.at(d->ops[part]))) l -= m.words(m.value_type.at(d->ops[part++]));
+                id = d->ops[part];
+            } else if (d->op == spv::OpCompositeInsert && d->ops.size() == 3) {
+                if (int(d->ops[2]) == l) { id = d->ops[0]; l = 0; } else id = d->ops[1];
+            } else return {id, l, d->op == spv::OpLoad && m.type_of(d->ops[0]).storage == spv::StorageClassPushConstant};
+        }
+        return {};
+    }
+    // Do three lanes of x and the number y lie together?
+    bool together(Id x, Id y) const {
+        const Origin w = origin(y, 0);
+        const bool single = m.words(m.value_type.at(x)) == 1;
+        for (int l = 0; l < 3; ++l) {
+            const Origin o = origin(x, single ? 0 : l);
+            if (!o.id || !w.id || o.uniform != w.uniform || (!o.uniform && o.id != w.id)) return false;
+        }
+        return true;
+    }
+    bool depends(Id on, const Instruction& i, std::set<Id>& seen) const {
+        bool r = false;
+        for_each_id(i, [&](Id x, size_t) {
+            if (r || x == on) { r = true; return; }
+            if (!seen.insert(x).second) return;
+            const Instruction* d = definition(x);
+            r = d && depends(on, *d, seen);
+        });
+        return r;
+    }
+    void sort() {
+        std::vector<Instruction> sorted;
+        std::set<Id> done;
+        auto put = [&](auto& self, const Instruction& i) -> void {
+            if (i.id && !done.insert(i.id).second) return;
+            for_each_id(i, [&](Id x, size_t) { const Instruction* d = definition(x); if (d && !done.count(x)) self(self, *d); });
+            sorted.push_back(i);
+        };
+        for (const Instruction& i : code) put(put, i);
+        code = std::move(sorted);
+        index();
+    }
+    void index() { at.clear(); for (size_t k = 0; k < code.size(); ++k) if (code[k].id) at[code[k].id] = k; }
+    bool step() {
+        for (size_t v = 0; v < code.size(); ++v) {
+            const Instruction x = code[v];
+            const bool extended = x.op == spv::OpExtInst;
+            if (!x.id || (x.op != spv::OpFMul && x.op != spv::OpFAdd && x.op != spv::OpFSub && x.op != spv::OpVectorTimesScalar && !extended)) continue;
+            if (extended && x.ops[1] != GLSLstd450FMix && x.ops[1] != GLSLstd450FClamp && x.ops[1] != GLSLstd450FMin && x.ops[1] != GLSLstd450FMax && x.ops[1] != GLSLstd450Fma) continue;
+            if (!m.has(x.id, spv::DecorationRelaxedPrecision) || m.words(x.type) != 3 || m.has(x.id, spv::DecorationNoContraction)) continue;
+            const spv::Op same = x.op == spv::OpVectorTimesScalar ? spv::OpFMul : x.op;
+            for (size_t a = 0; a < code.size(); ++a) {
+                const Instruction y = code[a];
+                if (y.op != same || !m.has(y.id, spv::DecorationRelaxedPrecision) || m.words(y.type) != 1 || m.has(y.id, spv::DecorationNoContraction) || (extended && y.ops[1] != x.ops[1])) continue;
+                const size_t from = extended ? 2 : 0, n = x.ops.size();
+                std::vector<Id> other(y.ops.begin(), y.ops.end());
+                bool ok = false;
+                for (int swap = 0; swap < (same == spv::OpFMul || same == spv::OpFAdd ? 2 : 1) && !ok; ++swap) {
+                    if (swap) std::swap(other[0], other[1]);
+                    ok = true;
+                    for (size_t k = from; k < n; ++k) ok = ok && together(x.ops[k], other[k]);
+                }
+                std::set<Id> seen, back;
+                if (!ok || depends(y.id, x, seen) || depends(x.id, y, back)) continue;
+                std::vector<Instruction> more;
+                auto add = [&](spv::Op op, Id type, std::vector<uint32_t> ops, Id id) {
+                    Instruction i;
+                    i.op = op;
+                    i.type = type;
+                    i.id = id ? id : m.bound++;
+                    i.ops = std::move(ops);
+                    if (!id) { m.value_type[i.id] = type; m.decorations[i.id][spv::DecorationRelaxedPrecision]; }
+                    more.push_back(i);
+                    return i.id;
+                };
+                std::vector<uint32_t> ops(x.ops.begin(), x.ops.begin() + long(from));
+                for (size_t k = from; k < n; ++k)
+                    ops.push_back(m.words(m.value_type.at(x.ops[k])) == 1 ? add(spv::OpCompositeConstruct, four, {x.ops[k], x.ops[k], x.ops[k], other[k]}, 0) : add(spv::OpCompositeConstruct, four, {x.ops[k], other[k]}, 0));
+                const Id both = add(same, four, ops, 0);
+                add(spv::OpVectorShuffle, x.type, {both, both, 0, 1, 2}, x.id);
+                add(spv::OpCompositeExtract, y.type, {both, 3}, y.id);
+                code.erase(code.begin() + long(std::max(v, a)));
+                code.erase(code.begin() + long(std::min(v, a)));
+                code.insert(code.begin() + long(std::min(v, a)), more.begin(), more.end());
+                index();
+                sort();
+                return true;
+            }
+        }
+        return false;
+    }
+};
+} // namespace
+
+bool join_alpha(Module& m) {
+    if (m.stage != Stage::Fragment) return false;
+    Id four = 0;
+    for (const auto& t : m.types) if (t.second.kind == Type::Vector && t.second.count == 4 && m.type(t.second.element).kind == Type::Float) four = t.first;
+    bool changed = false;
+    for (Function& f : m.functions)
+        for (Block& b : f.blocks) {
+            // Without writes to memory the order is free.
+            if (!four || std::any_of(b.code.begin(), b.code.end(), [&](const Instruction& i) { return i.op == spv::OpPhi || i.op == spv::OpVariable || i.op == spv::OpFunctionCall || (i.op == spv::OpStore && m.type_of(i.ops[0]).storage != spv::StorageClassOutput); })) continue;
+            AlphaJoiner j{m, b.code, four, {}};
+            j.index();
+            while (j.step()) changed = true;
+        }
     return changed;
 }
 

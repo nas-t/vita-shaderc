@@ -4,6 +4,7 @@
 #pragma once
 
 #include <set>
+#include <tuple>
 
 #include "vita_shaderc/backend/instruction_selection.hpp"
 #include "vita_shaderc/backend/value_mapping.hpp"
@@ -85,6 +86,39 @@ private:
     void find_half_values();
     bool half_operation(const Instruction&);
     int last_use(Id) const;
+
+    // ---- relaxed_values.cpp: mediump with 16 bits ----
+    std::set<const Instruction*> relaxed;        // calculate with 16 bits
+    std::set<Id> relaxed_texels;                 // arrive with 16 bits
+    std::map<Id, int> half_lane;                 // of single numbers, if not the first one
+    std::set<Id> color_parts;                    // calculated in color_pair
+    Reg color_pair, color_half;                  // color_half: the finished colour, until the last phase
+    struct Half { Reg r; int pick[4] = {-1, -1, -1, -1}; bool neg = false, abs = false; }; // pick -1: any
+    struct Copy { int lanes = 0, last = -1; Reg r; };
+    std::map<std::tuple<int, Id, int>, Copy> copies; // of 32-bit values: block, value, group of four words
+    std::map<std::vector<uint64_t>, Reg> uniform_halves;
+    void find_relaxed_values();
+    void plan_relaxed_values();
+    bool is_uniform(const Word&) const;
+    bool is_half(Id id) const { const Instruction* d = map.definition(id); return relaxed_texels.count(id) || (d && relaxed.count(d)); }
+    int lane_of(Id id) const { const auto l = half_lane.find(id); return l == half_lane.end() ? 0 : l->second; }
+    int color_lane(Id, int w) const;
+    bool reads_half(const Instruction* user, Id, int w) const;
+    bool ends_with_mad(const Instruction&);
+    Words color_words() const;
+    std::vector<Words> half_operands(const Instruction&);
+    Half half_source(const Words&);
+    Half uniform_half(const Words&, const Words* minus = nullptr);
+    Reg packed_uniforms(const Words&, const Words* minus);
+    void assemble(Reg d, const Words&, int written);
+    void half_copy(Reg d, int mask, const Half&, bool keep);
+    void half_emit(Opcode, Reg d, int mask, bool keep, std::vector<Half>);
+    Reg free_pair();
+    Reg half_target(const Instruction&, bool& keep);
+    bool relaxed_operation(const Instruction&);
+    void unpack_for_others(const Instruction&);
+    bool write_half_color();
+    void finish_half_color(Reg from);
     int input_of(const Words&, int dims) const;
 
     // ---- control_flow.cpp ----

@@ -75,7 +75,7 @@ uint64_t encode_wide(const Instruction& i, uint64_t common) {
     const Operand &a = i.s[0], &b = i.s[1], &c = i.s[2];
     const bool mad = i.op == Opcode::Mad;
     if (i.predicate || i.secondary || i.op > Opcode::Max || i.op == Opcode::Dsx || i.op == Opcode::Dsy) throw Error("internal error: wide instruction");
-    if (i.half ? (i.mask != 15 && i.mask != 7) || i.wide != 1 || i.op == Opcode::Frc || i.d.bank == Bank::Internal : i.d.bank != Bank::Internal && (mad || i.mask > 3)) throw Error("internal error: result of a wide instruction");
+    if (i.half ? !i.mask || i.mask > 15 || i.wide != 1 || i.op == Opcode::Frc || i.d.bank == Bank::Internal : i.d.bank != Bank::Internal && (mad || i.mask > 3)) throw Error("internal error: result of a wide instruction");
     uint64_t code[3] = {};
     const int lanes = i.mask >= 8 ? 4 : i.mask >= 4 ? 3 : i.mask >= 2 ? 2 : 1;
     for (int s = 0; s < (mad ? 3 : 2); ++s) {
@@ -100,6 +100,22 @@ uint64_t encode_wide(const Instruction& i, uint64_t common) {
 }
 
 } // namespace
+
+bool complete_picks(Opcode op, int s, int (&pick)[4], int lanes) {
+    if (op != Opcode::Mad && s == 0) { for (int l = 0; l < 4; ++l) if (pick[l] < 0) pick[l] = l; return true; }
+    const char* const* table = op != Opcode::Mad ? second_of_others : s == 0 ? first_of_mad : s == 1 ? second_of_mad : third_of_mad;
+    // The straight order first
+    for (int way = -1; way < 0 || table[way]; ++way) {
+        const char* t = way < 0 ? "xyzw" : table[way];
+        auto number = [&](int l) { return t[l] == 'w' ? 3 : t[l] - 'x'; };
+        bool same = true;
+        for (int l = 0; l < lanes; ++l) same = same && (pick[l] < 0 || pick[l] == number(l));
+        if (!same) continue;
+        for (int l = 0; l < 4; ++l) pick[l] = number(l);
+        return true;
+    }
+    return false;
+}
 
 bool wide_operand(Opcode op, int form, int s, const Operand& o, int lanes) {
     const bool mad = op == Opcode::Mad;
@@ -200,7 +216,7 @@ uint64_t encode(const Instruction& i, int offset) {
         if (i.mask == 3) {
             if (i.part != Part::F16 || i.imm || (i.d.n & 1)) throw Error("internal error: two numbers of 16 bits");
             w |= field(2, 34) | field(uint64_t(k + 1), 16);
-        }
+        } else if (i.part == Part::F16) w |= field(uint64_t(k), 16); // measured: an odd register takes this choice, that of the second lane
         break;
     }
     case Opcode::Pack: {

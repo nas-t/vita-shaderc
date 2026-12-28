@@ -223,6 +223,7 @@ void Usage::fuse() {
                         if ((d->op != spv::OpFMul && d->op != spv::OpVectorTimesScalar) || block_of.at(d) != block_of.at(&i)) continue;
                         if (m.has(x.id, spv::DecorationNoContraction)) continue;
                         if (uniform.count(d) && !uniform.count(&i)) continue; // better calculated once
+                        if (relaxed.count(d) != relaxed.count(&i)) continue;
                         // The same word must not be the other operand or belong to another lane.
                         int count = 0;
                         for (int q = 0; q < n; ++q) if (needed(i.id, q)) for (int o = 0; o < 2; ++o) { const Word y = map.of(i.ops[size_t(o)]).at(size_t(q)); count += y.kind == Word::Value && y.id == x.id && y.index == x.index; }
@@ -256,7 +257,7 @@ void Usage::fuse_scaled_sums() {
     auto exact = [](float v) { int n; return std::fabs(std::frexp(v, &n)) == 0.5f && n > -20 && n < 20; };
     for (const spirv::Block& b : f.blocks)
         for (const Instruction& i : b.code) {
-            if ((i.op != spv::OpFMul && i.op != spv::OpVectorTimesScalar && i.op != spv::OpFDiv) || m.has(i.id, spv::DecorationNoContraction)) continue;
+            if ((i.op != spv::OpFMul && i.op != spv::OpVectorTimesScalar && i.op != spv::OpFDiv) || m.has(i.id, spv::DecorationNoContraction) || relaxed.count(&i)) continue;
             for (int o = 0; o < (i.op == spv::OpFMul ? 2 : 1); ++o) {
                 std::vector<int> sums;
                 bool ok = true, any = false;
@@ -267,7 +268,7 @@ void Usage::fuse_scaled_sums() {
                     const Word x = map.of(i.ops[size_t(o)]).at(size_t(w)), k = map.of(i.ops[size_t(1 - o)]).at(i.op == spv::OpVectorTimesScalar ? 0 : size_t(w));
                     ok = x.kind == Word::Value && !x.abs && k.kind == Word::Constant && exact(as_float(k.bits)) && users(x.id, x.index).size() == 1 && !fused(x.id, x.index);
                     const Instruction* d = ok ? map.definition(x.id) : nullptr;
-                    ok = ok && d && (d->op == spv::OpFAdd || d->op == spv::OpFSub) && block_of.at(d) == block_of.at(&i) && !m.has(x.id, spv::DecorationNoContraction);
+                    ok = ok && d && (d->op == spv::OpFAdd || d->op == spv::OpFSub) && !relaxed.count(d) && block_of.at(d) == block_of.at(&i) && !m.has(x.id, spv::DecorationNoContraction);
                     if (!ok) break;
                     const Word p = map.of(d->ops[0]).at(size_t(x.index)), q = map.of(d->ops[1]).at(size_t(x.index));
                     ok = (p.kind == Word::Constant) != (q.kind == Word::Constant) && p.kind != Word::Undefined && q.kind != Word::Undefined;

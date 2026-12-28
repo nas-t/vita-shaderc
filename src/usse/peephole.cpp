@@ -351,7 +351,12 @@ void discard_early(std::vector<Instruction>& c) {
     size_t s = k;
     while (s > 0 && !ends_block(c[s - 1].op)) --s;
     std::vector<Effects> e;
-    for (size_t q = s; q <= k; ++q) e.push_back(effects(c[q]));
+    for (size_t q = s; q <= k; ++q) {
+        e.push_back(effects(c[q]));
+        // Tests and reads of memory only destroy internal registers, no result depends on that.
+        if ((is_test(c[q].op) || is_memory(c[q].op)) && c[q].d.bank != Bank::Internal)
+            e.back().writes.erase(std::remove_if(e.back().writes.begin(), e.back().writes.end(), [](int u) { return u >= 1024 && u < 2048; }), e.back().writes.end());
+    }
     // Behind branches a texture in the second phase may stop the GPU.
     const bool ways = std::any_of(c.begin(), c.end(), [](const Instruction& i) { return i.op == Opcode::Branch; });
     std::vector<char> stays(e.size());

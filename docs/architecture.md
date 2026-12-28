@@ -31,6 +31,10 @@ There is no intermediate representation of our own. `backend/value_mapping` is a
    Words that lie next to each other in a buffer are read together, up to 16 at a time (`find_neighbours`). Two
    uniforms that do not lie side by side are joined to a pair by the secondary program (`uniform_pair`). Filters, which
    only multiply texels by small numbers and add them, calculate with 16 bits (`backend/half_values.cpp`).
+   Arithmetic that is marked as `mediump` in a fragment shader also takes 16 bits, four lanes in one instruction
+   (`backend/relaxed_values.cpp`). `--no-mediump` calculates it with 32 bits.
+   In a shader that discards pixels, `order_discards` calculates first what decides about that, so that the rest,
+   above all textures, can move behind the `kill`.
 5. **Simplification** (`usse/peephole`). Copies and instructions without a use go. Then everything that decides about a
    branch is marked to run for helper pixels as well.
    A texture whose colour only goes to the output writes it there itself, as 16-bit numbers. If the colour is a sum
@@ -50,8 +54,10 @@ There is no intermediate representation of our own. `backend/value_mapping` is a
    counts what they cost.
 7. **Encoder** and **GXP writer.**
 
-What pays depends on the shader. So `compiler.cpp` translates the program up to six times (three levels of algebra, each with
-and without calculating constant components at once) and takes the shortest result. Versions that would come out the
+What pays depends on the shader. So `compiler.cpp` translates the program several times (three levels of algebra, each with
+and without joining the steps of colour and alpha, calculating constant components at once, and 16-bit arithmetic for
+`mediump`) and takes the cheapest result: the one with the fewest instructions, where a texel with 32-bit numbers
+counts as three more. Versions that would come out the
 same are left out.
 
 If registers run out, `translate` repeats the work with fewer uniforms in registers, then without moving

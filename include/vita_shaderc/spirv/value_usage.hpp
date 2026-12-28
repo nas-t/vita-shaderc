@@ -21,6 +21,8 @@ public:
 
     std::set<const Instruction*> uniform;                   // the same for all pixels or vertices; only fuse() reads it
 
+    std::set<const Instruction*> relaxed;                   // calculated with 16 bits; only fuse() reads it
+
     // Marks what is needed, starting at the outputs and branches.
     void demand();
     // Joins products with their only sum, and comparisons with the selects and

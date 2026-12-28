@@ -5,6 +5,7 @@
 #pragma once
 
 #include <array>
+#include <functional>
 #include <map>
 
 #include "vita_shaderc/usse/allocator.hpp"
@@ -134,6 +135,8 @@ public:
     bool pair(const Src* s, int count, Pair&, bool signs);
     bool uniform_pair(const Src*, Pair&);
     std::map<std::array<uint64_t, 2>, Reg> uniform_pairs;
+    // The secondary program calculates `count` words for everyone; needs uniform_code.
+    Reg in_secondary(int count, const std::function<void(Reg)>&);
 
 private:
     int labels = 0;

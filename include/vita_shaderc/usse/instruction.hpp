@@ -62,6 +62,7 @@ struct Instruction {
     int lod = 0;           // Sample: 0 implicit, 1 bias, 2 explicit, 3 gradients (x and y of both in four words)
     bool reversed = false; // Test with two operands: tests b - a in place of a - b
     bool half = false;     // Sample, MovPair, wide Mad, Mul and Add: four 16-bit numbers in two words
+    bool keep = false;     // wide with 16-bit numbers: the lanes that are not written hold something
     bool gather = false;   // Sample: the four texels a filter would mix, one behind the other
     bool is_signed = false, inverted = false;
     bool helpers = true;   // also for pixels that only help with derivatives

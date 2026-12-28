@@ -417,6 +417,8 @@ Ins decode(uint64_t w, bool sec) {
             for (int k = 0; k < 4; ++k)
                 if (i.mask >> k & 1) i.s1.swz.c[k] = (two && i.mask == 15) ? t.c[k % 2] : t.c[taken++];
         }
+        // Measured: the first lane of a result in an odd register takes the choice of the second lane.
+        else if (df == Fmt::F32 && i.d.bank != Bank::Internal && (n7d & 1)) for (int k = 0; k < 3; ++k) i.s1.swz.c[k] = i.s1.swz.c[k + 1];
         i.mult[0] = 1; i.mult[3] = 1;
         i.mult[1] = i.mult[2] = is_float(sf) ? 2 : 1;
         i.nsrc = sf == Fmt::F32 ? 2 : 1;
@@ -912,7 +914,8 @@ struct Runner {
         case Op::Nop: case Op::Wait: case Op::Emit: case Op::End: return;
         case Op::Phase:
             if (program.phase_count > 1 && program.fragment() && (program.flags & 2) && i.a == 1 && !i.b) { fail("hang: the first phase does not know that pixels run apart"); return; } // seen on the console now and then
-            // Temporaries survive a phase change, internal registers do not.
+            // The compiler does not count on temporaries behind a phase change, so the model destroys them, too. Internal registers do not survive it.
+            for (uint32_t& t : m.temp) t = 0x7fc0dead;
             for (auto& r : m.internal) for (uint32_t& t : r) t = 0x7fc0dead;
             return;
         case Op::Kill: m.killed = !passes(m, shortpred(i.a)); return;

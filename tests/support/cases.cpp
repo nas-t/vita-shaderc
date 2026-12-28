@@ -177,6 +177,8 @@ layout(std140, binding = 0) uniform Bones { mat4 bones[4]; vec4 color[4]; };
         fragment(std::string("selection by ") + e, std::string("o = ") + e + " ? a : b;");
         fragment(std::string("branch by ") + e, std::string("o = a; if (") + e + ") { for (int n = 0; n < i.x + 9; ++n) o = o * 0.5 + b; } else o.x = b.y;", 5e-3f);
     }
+    add(vsc::Stage::Fragment, "#version 450\nlayout(location = 0) in vec4 a; layout(location = 1) in vec2 uv; layout(location = 0) out mediump vec4 o;\nlayout(binding = 0) uniform mediump sampler2D tex;\n",
+        "transparent texels", "mediump vec4 c = texture(tex, uv); if (c.a < 0.5) discard; o = vec4(a.rgb * 0.5, 1.0);", 2e-3f);
     fragment("discard by two conditions", "o = a; if (a.x < b.x && a.y > b.y) discard;");
     fragment("discard by one of two conditions", "o = a; if (a.x < b.x || a.y > b.y) discard;");
     fragment("a joined condition used twice", "bool c = a.x < b.x && a.y > b.y; o = c ? a : b; if (!c) o.w = 0.5;");
@@ -410,6 +412,7 @@ layout(std140, binding = 0) uniform Bones { mat4 bones[4]; vec4 color[4]; };
     pixel("names that became functions", "float round(float x) { return floor(x + 0.5) * 2.0; } highp mat3 transpose(highp mat3 x) { return x * 2.0; }\nvoid main() { gl_FragColor = vec4(transpose(mat3(m[0].xyz, m[1].xyz, m[2].xyz)) * a.xyz, round(b.x * 3.0)); }");
     pixel("texture as an argument", "vec4 get(sampler2D from, lowp vec2 at) { return texture2D(from, at); }\nvoid main() { gl_FragColor = get(texture, uv) + get(texture, uv.yx); }");
     pixel("discard and conditions", "if (a.x < 0.0 && b.y > 0.2) discard; bvec3 c = lessThan(a.xyz, b.xyz); gl_FragColor = any(c) ? vec4(a.xyz, 1.0) : u;");
+    pixel("colour on both sides of a discard", "vec4 c = texture2D(texture, uv) * u; if (c.a < 0.1) discard; gl_FragColor = vec4(mix(c.rgb, b.rgb, a.x), s);");
     pixel("lights", "struct Light { vec3 at; float power; };\nvec3 shine(const in Light l, vec3 n) { return l.at * max(dot(n, normalize(l.at)), 0.0) * l.power; }\n"
                     "void main() { Light l; l.at = u.xyz; l.power = s; vec3 n = normalize(a.xyz + vec3(0.0, 0.0, 2.0)); gl_FragColor = vec4(shine(l, n) + pow(abs(b.x), 4.0), 1.0); }");
     const std::string vertex_es = "attribute vec4 a; attribute vec3 b; attribute vec2 uv;\nuniform mat4 m; uniform vec4 u; uniform mat3 n; uniform float s;\nvarying vec4 o; varying vec3 q; varying vec2 r[2], t;\n";

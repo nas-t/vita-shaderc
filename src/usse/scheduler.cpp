@@ -158,6 +158,15 @@ void schedule(std::vector<Instruction>& c) {
     }
 }
 
+void release_helpers(std::vector<Instruction>& c) {
+    const auto guides = [](const Instruction& i) { return i.op == Opcode::Branch || i.op == Opcode::Sample || i.op == Opcode::Dsx || i.op == Opcode::Dsy; };
+    for (size_t k = c.size(); k-- > 0;) {
+        if (guides(c[k]) || std::any_of(c[k].both.begin(), c[k].both.end(), guides)) return;
+        c[k].helpers = false;
+        for (Instruction& i : c[k].both) i.helpers = false;
+    }
+}
+
 void guide_helpers(std::vector<Instruction>& c) {
     std::set<int> needed;
     size_t end = 0; // nothing behind the last branch decides about one

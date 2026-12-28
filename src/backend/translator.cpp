@@ -133,10 +133,14 @@ void Generator::write_outputs() {
         return;
     }
     Vec c{Src::number(0), Src::number(0), Src::number(0), Src::number(1)};
+    if (!color_in_place && write_half_color()) {
+        for (const Final& x : finals) if (out.interface.outputs[x.output].kind != gxm::Output::Color && x.value.kind != Word::Undefined) e.move({depth}, {source(x.value, Kind::Float)});
+        return;
+    }
     for (const Final& x : finals) {
         const gxm::Output& o = out.interface.outputs[x.output];
         if (x.value.kind == Word::Undefined) continue;
-        if (o.kind == gxm::Output::Color) c[size_t(x.component)] = source(x.value, Kind::Float);
+        if (o.kind == gxm::Output::Color) { if (!color_in_place) c[size_t(x.component)] = source(x.value, Kind::Float); }
         else e.move({depth}, {source(x.value, Kind::Float)});
     }
     if (color_in_place) return;
@@ -239,8 +243,16 @@ void Generator::place_inputs() {
         for (size_t k = 0; k < in.size(); ++k) if (out.input_components[k]) place(k, in[k].kind == gxm::Input::Location ? 4 : 1);
     } else {
         std::vector<char> done(early_textures.size());
+        auto relaxed_early = [&](size_t t) { for (const Instruction* i : early_textures[t].users) if (use.needed(*i)) return relaxed_texels.count(i->id) != 0; return false; };
         auto texture = [&](size_t t) {
             done[t] = 1;
+            if (relaxed_early(t)) {
+                int end = -1;
+                for (const Instruction* i : early_textures[t].users) if (use.needed(*i)) { half_places[i->id] = {Bank::Primary, reg}; end = std::max(end, last_use(i->id)); }
+                for (int c = 0; c < 2; ++c) ends.push_back({{Bank::Primary, reg + c}, end});
+                reg += 2;
+                return;
+            }
             for (int c = 0; c < 4; ++c) {
                 const Reg r{Bank::Primary, reg + c};
                 int end = -1;
@@ -279,6 +291,7 @@ void Generator::place_inputs() {
                 it.unit = early_textures[t].unit;
                 it.coordinates = int(k);
                 it.cube = early_textures[t].cube;
+                it.half = relaxed_early(t);
                 texture(t);
                 break;
             }
@@ -294,7 +307,7 @@ void Generator::place_inputs() {
             it.unit = early_textures[t].unit;
             it.coordinates = early_textures[t].coordinates;
             it.cube = early_textures[t].cube;
-            it.half = color_in_place || int(t) == half_early;
+            it.half = color_in_place || int(t) == half_early || relaxed_early(t);
             out.iterators.push_back(it);
             texture(t);
         }
@@ -303,6 +316,7 @@ void Generator::place_inputs() {
     e.file.reserve(Bank::Primary, 0, reg);
     for (const auto& [r, end] : ends) e.file.expire_at(r, end);
     e.file.expire(-1);
+    for (const EarlyTexture& t : early_textures) for (const Instruction* i : t.users) if (use.needed(*i) && relaxed_texels.count(i->id)) { unpack_for_others(*i); e.release_scratch(); }
 
     // Values that need instructions at the start
     for (size_t k = 0; k < in.size(); ++k) {
@@ -537,11 +551,13 @@ void Generator::run() {
     find_constant_code();
     use.uniform = std::move(constant_code);
     constant_code.clear();
+    find_relaxed_values();
     use.fuse();
-    find_half_values();
+    if (relaxed.empty() && relaxed_texels.empty()) find_half_values();
     find_constant_code();
     use.find_ranges(constant_code);
     find_color_in_place();
+    plan_relaxed_values();
 
     std::set<int> buffers;
     for (const spirv::Block& b : f.blocks)
@@ -642,7 +658,7 @@ void Generator::finish() {
     auto simple = [](Opcode o) { usse::Instruction i; i.op = o; return i; };
     if (end_used) e.label(end_label);
     if (out.phases == 2) {
-        if (color.empty()) write_outputs(); // every pixel is discarded
+        if (color.empty() && !color_half.valid()) write_outputs(); // every pixel is discarded
         // The instruction ignores the lowest bit of this register's number.
         const Reg mask{Bank::Secondary, e.data.base + e.data_word(1, 2)};
         e.data.literals.push_back({mask.n - e.data.base, 0xe000});
@@ -653,7 +669,8 @@ void Generator::finish() {
         e.emit(simple(Opcode::NopEnd));
         e.emit(simple(Opcode::PhaseLast));
         e.helpers = false;
-        e.pack_half({Bank::Primary, 0}, color.empty() ? Vec(4, Src::number(0)) : color);
+        if (color_half.valid()) finish_half_color(color_half);
+        else e.pack_half({Bank::Primary, 0}, color.empty() ? Vec(4, Src::number(0)) : color);
         body.insert(body.begin(), simple(Opcode::PhaseFirst));
     } else body.insert(body.begin(), simple(Opcode::PhaseLast));
     if (!fragment) e.emit(simple(Opcode::Emit));
@@ -680,6 +697,7 @@ void Generator::finish() {
             if (again) body.erase(body.begin() + long(k));
         }
     }
+    if (fragment) usse::release_helpers(body);
     if (options.optimize) {
         usse::simplify(body);
         const size_t before = body.size();
@@ -692,6 +710,7 @@ void Generator::finish() {
         targets.clear();
         for (const usse::Instruction& i : body) if (i.op == Opcode::Branch) targets.insert(i.imm);
     }
+    if (fragment) usse::release_helpers(body); // some branches are gone
     // Only programs whose pixels or vertices take different ways need the mark.
     // It must not stand in others: a texture in a loop hangs the GPU then.
     out.branches = std::any_of(body.begin(), body.end(), [](const usse::Instruction& i) { return i.op == Opcode::Branch && i.apart; });
@@ -762,8 +781,9 @@ void Generator::finish() {
         }
     }
     if (texel_half) out.iterators.back().half = true;
+    int primary = e.file.top(Bank::Primary);
     if (options.optimize) {
-        usse::share_places(body, e.file.top(Bank::Primary));
+        primary = usse::share_places(body, primary);
         usse::close_gaps(body);
     }
     for (std::vector<usse::Instruction>* c : {&constant_body, &body}) {
@@ -791,7 +811,7 @@ void Generator::finish() {
         for (const Reg& r : {i.d, i.s[0].r, i.s[1].r, i.s[2].r}) if (r.valid() && r.bank == Bank::Temp && r.n >= out.temporaries) throw Error("internal error: temporary " + std::to_string(r.n) + " of " + std::to_string(out.temporaries));
     out.secondary = usse::encode(constant_body);
     out.primary = usse::encode(body);
-    out.primary_attributes = std::max(e.file.top(Bank::Primary), fragment ? 2 : 0);
+    out.primary_attributes = std::max(primary, fragment ? 2 : 0);
     for (const usse::Instruction& i : body) if (i.larger.bank == Bank::Primary && i.larger.valid()) out.primary_attributes = std::max(out.primary_attributes, (i.larger.n | 1) + 1); // a whole pair
     out.data_base = e.data.base;
     out.data_words = e.data.used;

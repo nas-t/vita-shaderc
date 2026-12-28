@@ -35,6 +35,7 @@ All others have 32 bits. Most float instructions work on pairs that start at an 
 - **Pack:** only the selected halves of the destination change. The others keep their old value. From a float to an integer
   it rounds, it does not cut off: `int(x)` needs floor(|x|) first.
 - **Unpack** of 16-bit floats writes two words at once, and three or four to an internal register.
+  One word in an odd register takes the choice of the second lane (bits 16 and 17), not that of the first (bits 0 and 1).
 - **Fetch** reads up to 16 words at once.
 - **Wait** can carry the mark against a change of the thread (bit 43). It needs no `nop` behind it.
 - **Rcp, Rsq, Log, Exp** read any word of an internal register, bits 35 and 36 say which.
@@ -74,6 +75,10 @@ All others have 32 bits. Most float instructions work on pairs that start at an 
   with a program of Sony's compiler, only when the pixels took different ways. The reason is unknown. Without
   branches the same shader runs, therefore short ones become instructions under a condition. For longer ones the
   compiler prints a warning. Small pictures do not show the fault.
+- **Dependent texture in front of a discard:** one program that read such a texture with 32-bit numbers into four
+  temporaries in the first of its two phases stopped the GPU. Others with 16-bit texels and at most two temporaries
+  run, as those of Sony's compiler do. The reason is not proven; the compiler moves the texture behind the discard
+  where the condition does not need it.
 - **Conditions:** `mad.f32` knows p0 and p1, but not "not p0": with 3 in its field it always runs. The other vector
   instructions (`mul`, `add`, `frc`, `min`, `max`, `dp`) count 4 = not p0, all the rest 5 = not p0.
 - **Program flag 0x2** marks programs whose instances take different ways. An implicit texture read in a loop of a

@@ -16,6 +16,11 @@ std::vector<Dependency> dependencies(const std::vector<Instruction>&, size_t fir
 // left behind they might never leave a loop.
 void guide_helpers(std::vector<Instruction>&);
 
+// Stops the helper pixels behind the last texture, derivative and branch. In a
+// program that discards pixels they must not take part in the discard: with a
+// texture read by the program in front of it this has stopped the GPU.
+void release_helpers(std::vector<Instruction>&);
+
 // Orders the instructions of every straight piece: reads of memory early,
 // their users late, else the longest chain first.
 void schedule(std::vector<Instruction>&);

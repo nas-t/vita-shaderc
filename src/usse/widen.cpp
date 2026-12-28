@@ -13,6 +13,7 @@
 #include <map>
 #include <set>
 
+#include "vita_shaderc/compiler.hpp"
 #include "vita_shaderc/usse/encoder.hpp"
 #include "vita_shaderc/usse/peephole.hpp"
 #include "vita_shaderc/usse/scheduler.hpp"
@@ -795,7 +796,7 @@ void close_gaps(std::vector<Instruction>& c) {
     for (Instruction& i : c) { each(i); for (Instruction& x : i.both) each(x); }
 }
 
-void share_places(std::vector<Instruction>& c, int primary) {
+int share_places(std::vector<Instruction>& c, int primary) {
     constexpr int temps = max_temp / 2, places = temps + max_primary / 2;
     auto pair_of = [&](int u) {
         if (u < max_temp) return u / 2;
@@ -844,14 +845,22 @@ void share_places(std::vector<Instruction>& c, int primary) {
         each(c[k]);
         for (const Instruction& i : c[k].both) each(i);
     }
+    // Nobody promises that temporary registers keep their values where the last phase begins: what is needed behind that goes to primary ones.
+    std::vector<char> crosses(static_cast<size_t>(temps));
+    bool must = false;
+    for (size_t k = 0; k < c.size(); ++k) {
+        if (c[k].op != Opcode::PhaseLast) continue;
+        for (int u = 0; u < max_temp; ++u) if (behind[k].test(size_t(u))) must = crosses[size_t(base[size_t(u / 2)])] = 1;
+    }
     std::vector<int> to(static_cast<size_t>(temps), -1);
-    int most = 0, before = 0;
+    int most = 0, before = 0, wanted = primary;
     std::vector<Pairs> here(static_cast<size_t>(places)); // the old pairs in every new place
     for (int p = 0; p < places; ++p) if (p >= temps) here[size_t(p)].set(size_t(p));
     for (int p = 0; p < temps; ++p) if (used[size_t(p)]) before = p + 1;
     std::vector<int> order;
     auto next = [&](int u) { const int p = u < max_temp ? base[size_t(u / 2)] : -1; if (p >= 0 && !std::count(order.begin(), order.end(), p)) order.push_back(p); };
     for (const Effects& x : e) { for (int u : x.reads) next(u); for (int u : x.writes) next(u); }
+    std::stable_partition(order.begin(), order.end(), [&](int b) { return crosses[size_t(b)] != 0; });
     for (int b : order) {
         std::vector<int> pairs;
         for (int p = 0; p < temps; ++p) if (base[size_t(p)] == b) pairs.push_back(p);
@@ -862,15 +871,21 @@ void share_places(std::vector<Instruction>& c, int primary) {
             return true;
         };
         for (int at = temps; at < temps + primary / 2 && place < 0; ++at) if (fits(at, temps + primary / 2)) place = at;
+        if (crosses[size_t(b)]) {
+            for (int at = temps + primary / 2; at < places && place < 0; ++at) if (fits(at, places)) place = at;
+            if (place < 0) throw Error("too many values are needed behind a discard");
+        }
         for (int at = 0; at < temps && place < 0; ++at) if (fits(at, temps)) place = at;
-        if (place < 0) return;
+        if (place < 0 && must) throw Error("too many registers in a program that discards pixels");
+        if (place < 0) return primary;
         for (int p : pairs) {
             to[size_t(p)] = place + p - low;
             here[size_t(place + p - low)].set(size_t(p));
             if (place < temps) most = std::max(most, place + p - low + 1);
+            else wanted = std::max(wanted, 2 * (place + p - low - temps + 1));
         }
     }
-    if (most >= before) return;
+    if (most >= before && !must) return primary;
     std::vector<Instruction> r = c;
     auto move = [&](Reg& x) {
         if (!x.valid() || x.bank != Bank::Temp) return;
@@ -879,7 +894,13 @@ void share_places(std::vector<Instruction>& c, int primary) {
     };
     auto each = [&](Instruction& i) { move(i.d); move(i.larger); for (Operand& o : i.s) move(o.r); };
     for (Instruction& i : r) { each(i); for (Instruction& x : i.both) each(x); }
-    if (validate(r).empty()) c = std::move(r);
+    const std::string problem = validate(r);
+    if (!problem.empty()) {
+        if (must) throw Error("internal error: " + problem);
+        return primary;
+    }
+    c = std::move(r);
+    return wanted;
 }
 
 bool early_textures(std::vector<Instruction>& c, int most_registers) {

@@ -26,7 +26,7 @@ Options: `-DVSC_TESTS=OFF`, `-DVSC_SANITIZE=ON`, `-DVSC_STATIC=ON`.
     vita-shaderc shader.frag -o shader_f.gxp
     vita-shaderc --check shader_v.gxp shader_f.gxp
 
-`vita-shaderc --help` lists all options. The library has the same functions, see
+In fragment shaders `mediump` arithmetic has 16 bits, `--no-mediump` gives it 32. `vita-shaderc --help` lists all options. The library has the same functions, see
 `include/vita_shaderc/compiler.hpp`.
 
 How GLSL maps to GXM:

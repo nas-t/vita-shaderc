@@ -164,7 +164,7 @@ void Generator::sample(const Instruction& i, const Regs& d) {
     usse::Instruction t;
     t.op = Opcode::Sample;
     t.dims = dims;
-    t.half = halves.count(i.id) != 0;
+    t.half = halves.count(i.id) || relaxed_texels.count(i.id);
     Src lod;
     const uint32_t mask = i.ops.size() > 2 ? i.ops[2] : 0;
     if (mask & ~uint32_t(spv::ImageOperandsBiasMask | spv::ImageOperandsLodMask | spv::ImageOperandsGradMask))
@@ -421,7 +421,7 @@ void Generator::operation(const Instruction& i) {
     if (map.is_alias(i)) return;
     std::vector<int> lanes = needed_lanes(i);
     if (lanes.empty()) return;
-    if (half_operation(i)) return;
+    if (half_operation(i) || relaxed_operation(i)) return;
     if (i.op >= spv::OpImageSampleImplicitLod && i.op <= spv::OpImageSampleProjExplicitLod) {
         // All four words arrive, also those that nobody reads.
         const Regs s = e.scratch(4);

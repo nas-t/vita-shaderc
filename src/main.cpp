@@ -23,6 +23,7 @@ const char* const usage =
     "  --dump-spirv     print the SPIR-V that the backend translates\n"
     "  --no-opt         leave out the optional optimizations\n"
     "  --no-half        texels always have 32 bits, never 16\n"
+    "  --no-mediump     mediump is calculated with 32 bits\n"
     "  --no-wide        no arithmetic with more than two numbers at once\n"
     "  --no-schedule    keep the order of the instructions\n"
     "  --check A B      check if a vertex and a fragment program (.gxp) fit together\n";
@@ -74,6 +75,7 @@ int main(int argc, char** argv) {
         else if (a == "--dump-spirv") dump = true;
         else if (a == "--no-opt") options.optimize = false;
         else if (a == "--no-half") options.half = false;
+        else if (a == "--no-mediump") options.mediump = false;
         else if (a == "--no-wide") options.wide = false;
         else if (a == "--no-schedule") options.schedule = false;
         else if (a == "--check") check = true;

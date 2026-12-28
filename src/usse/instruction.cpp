@@ -49,7 +49,12 @@ Effects effects(const Instruction& i) {
                 if (o.r.bank == Bank::Internal) e.reads.push_back(unit(o.r, o.pick[k])); // these keep 32 bits
                 else read({o.r.bank, (o.r.n & ~1) + o.pick[k] / 2});
             }
-            if (!(k & 1)) write({i.d.bank, (i.d.n & ~1) + k / 2});
+        }
+        for (int w = 0; w < 2; ++w) {
+            const int lanes = i.mask >> (2 * w) & 3;
+            const Reg r{i.d.bank, (i.d.n & ~1) + w};
+            if (lanes) write(r);
+            if (i.keep && (lanes == 1 || lanes == 2)) read(r);
         }
         return e;
     }

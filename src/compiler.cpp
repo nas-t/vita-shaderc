@@ -14,6 +14,14 @@
 
 namespace vsc {
 namespace {
+// Instructions, and three more for every texel with 32-bit numbers. Measured: nine of them for each pixel took 11 ms longer than with 16 bits.
+size_t cost(const gxm::Metadata& p) {
+    size_t n = p.primary.size();
+    for (const uint64_t w : p.primary) if (w >> 59 == 28 && (w >> 46 & 3) == 3) n += 3;
+    for (const gxm::Iterator& i : p.iterators) if (i.unit >= 0 && !i.half) n += 3;
+    return n;
+}
+
 void translate(Result& r, const Options& o, Target target) {
     spirv::validate(r.spirv);
     const spirv::Module m = spirv::parse(r.spirv);
@@ -26,25 +34,35 @@ void translate(Result& r, const Options& o, Target target) {
     std::string problem_of_first;
     enum { None, Simple, Factors };
     std::vector<std::vector<uint32_t>> known; // else a translation would come out the same again
-    for (int algebra : {Factors, Simple, None}) {
-        if (!o.optimize && algebra) continue;
+    for (int variant = 0; variant < 6; ++variant) {
+        const int algebra = Factors - variant / 2;
+        const bool join = !(variant & 1);
+        if (!o.optimize && (algebra || join)) continue;
         spirv::Module p = spirv::parse(r.optimized);
+        if (o.optimize) spirv::join_conditions(p);
         for (spirv::Function& f : p.functions) spirv::analyze_control_flow(f);
         if (algebra) spirv::simplify_algebra(p, algebra == Factors);
+        if (join && (!o.mediump || !spirv::join_alpha(p))) continue;
+        if (o.optimize) { spirv::order_discards(p); spirv::order_color(p); }
         std::vector<uint32_t> text;
         auto add = [&](const spirv::Instruction& i) { text.insert(text.end(), {uint32_t(i.op), i.id, uint32_t(i.ops.size())}); text.insert(text.end(), i.ops.begin(), i.ops.end()); };
         for (const auto& c : p.constants) add(c.second);
         for (const spirv::Function& f : p.functions) for (const spirv::Block& b : f.blocks) for (const spirv::Instruction& i : b.code) add(i);
         if (std::find(known.begin(), known.end(), text) != known.end()) continue;
         known.push_back(std::move(text));
+        const bool marked = p.stage == Stage::Fragment && std::any_of(p.decorations.begin(), p.decorations.end(), [](const auto& d) { return d.second.count(spv::DecorationRelaxedPrecision) != 0; });
         bool folds = true; // there are constant words
-        for (bool fold : {true, false}) {
+        for (int way = 0; way < 4; ++way) {
+            const bool fold = !(way & 1);
             if (fold ? !o.optimize : o.optimize && !folds) continue;
+            Options with = o;
+            with.mediump = o.mediump && way < 2;
+            if (way > 1 && (!o.mediump || !marked)) continue;
             try {
-                gxm::Metadata x = backend::translate(p, o, fold, fold ? &folds : nullptr);
-                if (first || x.primary.size() < program.primary.size() || (x.primary.size() == program.primary.size() && x.secondary.size() < program.secondary.size())) program = std::move(x);
+                gxm::Metadata x = backend::translate(p, with, fold, fold ? &folds : nullptr);
+                if (first || cost(x) < cost(program) || (cost(x) == cost(program) && x.secondary.size() < program.secondary.size())) program = std::move(x);
                 first = false;
-            } catch (const Error& e) { problem_of_first = e.what(); }
+                } catch (const Error& e) { problem_of_first = e.what(); }
         }
     }
     if (first) throw Error(problem_of_first);

@@ -181,27 +181,35 @@ bool Emitter::uniform_pair(const Src* in, Pair& p) {
     }
     auto known = uniform_pairs.find(key);
     if (known == uniform_pairs.end()) {
-        const Reg r = file.take(Bank::Secondary, 2, 0);
-        if (!r.valid()) return false;
-        file.reserve(r.bank, r.n, 2);
-        std::vector<usse::Instruction>* const before = code;
-        const Regs mine = std::move(taken), inner = std::move(held); // the other program has internal registers of its own
-        held.clear();
-        taken.clear();
-        code = uniform_code;
-        secondary = true;
-        const Regs d{r, {r.bank, r.n + 1}};
-        move(d, {in[0], in[1]});
-        release_scratch();
-        secondary = false;
-        code = before;
-        taken = mine;
-        held.clear();
-        if (std::find(inner.begin(), inner.end(), d[0]) == inner.end() && std::find(inner.begin(), inner.end(), d[1]) == inner.end()) held = inner;
+        const Reg free = file.take(Bank::Secondary, 2, 0);
+        if (!free.valid()) return false;
+        file.release(free);
+        const Reg r = in_secondary(2, [&](Reg d) { move({d, {d.bank, d.n + 1}}, {in[0], in[1]}); });
         known = uniform_pairs.emplace(key, r).first;
     }
     p = {known->second, Lanes::XY, false, false};
     return true;
+}
+
+Reg Emitter::in_secondary(int count, const std::function<void(Reg)>& calculate) {
+    const Reg r = file.take(Bank::Secondary, count, count > 1 ? 0 : -1);
+    if (!r.valid()) throw usse::OutOfRegisters{"secondary attributes"};
+    std::vector<usse::Instruction>* const before = code;
+    const Regs mine = std::move(taken), inner = std::move(held); // the other program has internal registers of its own
+    held.clear();
+    taken.clear();
+    code = uniform_code;
+    secondary = true;
+    calculate(r);
+    release_scratch();
+    secondary = false;
+    code = before;
+    taken = mine;
+    held.clear();
+    bool lost = false;
+    for (int k = 0; k < count; ++k) lost = lost || std::find(inner.begin(), inner.end(), Reg{r.bank, r.n + k}) != inner.end();
+    if (!lost) held = inner;
+    return r;
 }
 
 bool Emitter::readable_first(const Reg& r) const {
@@ -515,7 +523,17 @@ Src Emitter::dot(const Vec& x, const Vec& y, const Reg* to) {
     auto regs = [](const Vec& s) { Regs r; for (const Src& e : s) r.push_back(e.r); return r; };
     auto simple = [&](int q) { return even_signs[q] && v[q][0].plain(); };
     int in = simple(0) && held == regs(v[0]) ? 0 : 1;
-    if (!(simple(in) && held == regs(v[in])) && !simple(in) && simple(1 - in)) in = 1 - in;
+    const bool holds = simple(in) && held == regs(v[in]);
+    if (!holds && !simple(in) && simple(1 - in)) in = 1 - in;
+    // The other operand is read from its registers if they lie side by side. So the one that does not
+    // goes to the internal register, where the next dot product, often of the same matrix, finds it again.
+    auto side_by_side = [&](int q) {
+        int first = 1000;
+        for (const Src& s : v[q]) first = std::min(first, s.r.n);
+        first &= ~1;
+        return even_signs[q] && v[q][0].r.bank != Bank::Constant && std::all_of(v[q].begin(), v[q].end(), [&](const Src& s) { return s.r.bank == v[q][0].r.bank && s.r.n - first < 4; });
+    };
+    if (!holds && !side_by_side(1 - in) && side_by_side(in) && simple(1 - in)) in = 1 - in;
     if (!simple(in)) v[in] = plain(v[in]);
     if (!even_signs[1 - in]) v[1 - in] = plain(v[1 - in]);
     Vec& o = v[1 - in];
