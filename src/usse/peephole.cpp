@@ -12,7 +12,9 @@ std::vector<Live> liveness(const std::vector<Instruction>& c, const std::vector<
     std::map<int, size_t> labels;
     for (size_t k = 0; k < c.size(); ++k) if (c[k].op == Opcode::Label) labels[c[k].imm] = k;
     Live end; // results of the program
-    for (int n = 0; n < 2; ++n) end.set(size_t(unit({Bank::Primary, n})));
+    // The colour lies in pa0, while a program for vertices ends with an instruction that hands on its outputs.
+    const bool vertex = std::any_of(c.begin(), c.end(), [](const Instruction& i) { return i.op == Opcode::Emit; });
+    if (!vertex) for (int n = 0; n < 2; ++n) end.set(size_t(unit({Bank::Primary, n})));
     for (int n = 0; n < 256; ++n) end.set(size_t(unit({Bank::Output, n})));
     std::vector<Live> before(c.size() + 1), behind(c.size());
     before[c.size()] = end;

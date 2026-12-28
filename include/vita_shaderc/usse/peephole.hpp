@@ -62,6 +62,10 @@ void through_internal(std::vector<Instruction>&);
 
 // Dot products that feed others or an output (transforms.cpp)
 void shorten_transforms(std::vector<Instruction>&);
+// Two copies of single words for one pair become one instruction. For the end: single copies fit into others.
+void join_copies(std::vector<Instruction>&);
+// The alpha 0 or 1 of a colour is written by the last step of the other lanes. value: of a uniform, if known
+void join_alpha(std::vector<Instruction>&, const std::function<bool(Reg, float&)>& value);
 
 // Joins the unpacking of 16-bit numbers with the load of an internal register.
 void fold_unpacks(std::vector<Instruction>&);

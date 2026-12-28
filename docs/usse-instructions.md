@@ -29,6 +29,7 @@ All others have 32 bits. Most float instructions work on pairs that start at an 
 - **Cmov:** `< 0` looks at the sign bit only, so -0 counts as negative.
   So `a < b ? x : y` is calculated as `b - a <= 0 ? y : x`, which treats both zeros alike. If one of them is
   NaN, the result is x.
+  With 16-bit numbers (4 in the field at bit 40) it chooses four of them, and each lane tests its own.
 - **Dot:** the number of the lanes of the internal operand can be 15 with four lanes: x, y, z and the number 1. An internal
   result goes to the lanes of the mask, the others stay.
 - **Internal registers** hold 32 bits in each lane, also for instructions with 16-bit numbers. They write and read them
@@ -40,6 +41,8 @@ All others have 32 bits. Most float instructions work on pairs that start at an 
   one into an internal register.
 - **Pack:** only the selected halves of the destination change. The others keep their old value. From a float to an integer
   it rounds, it does not cut off: `int(x)` needs floor(|x|) first.
+  `pck.f32.f32` also writes a pair of any other register, with any words of two pairs. It keeps all bits, so it copies
+  whole numbers, too.
 - **Unpack** of 16-bit floats writes two words at once, and three or four to an internal register.
   One word in an odd register takes the choice of the second lane (bits 16 and 17), not that of the first (bits 0 and 1).
 - **Fetch** reads up to 16 words at once.
@@ -65,6 +68,7 @@ All others have 32 bits. Most float instructions work on pairs that start at an 
   With 16-bit numbers a pair of registers holds all four, so Mad, Mul and Add take and write any register.
 - **Numbers as lanes:** the first operand of Mul, Add, Frc, Min and Max can take 0, 1, 2 or 0.5 in place of each word
   (4 to 7 in its field).
+  The second operand of all but Mad has only x, y, z and the number 1 (15 in its field).
 - **Time:** nearly every instruction takes one step, also with four lanes, and also Rcp, Rsq, Log and Exp. Instructions
   with two or three operands from outside of the internal registers can take up to half a step more, mostly if one of
   them is a secondary attribute. `nop` costs next to nothing. A texel with 32-bit numbers costs more than one with

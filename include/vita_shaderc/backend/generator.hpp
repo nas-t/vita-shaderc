@@ -103,7 +103,11 @@ private:
     bool is_half(Id id) const { const Instruction* d = map.definition(id); return relaxed_texels.count(id) || (d && relaxed.count(d)); }
     int lane_of(Id id) const { const auto l = half_lane.find(id); return l == half_lane.end() ? 0 : l->second; }
     int color_lane(Id, int w) const;
-    bool reads_half(const Instruction* user, Id, int w) const;
+    bool reads_half(const Instruction* user, Id, int w);
+    bool half_test(const Instruction* compare); // tests a number with 16 bits for a choice between uniforms
+    bool only_tested(const Instruction&);
+    std::map<const Instruction*, spirv::Id> half_tests; // choices and the numbers they test
+    std::set<const Instruction*> tested;                // numbers for nothing but such tests
     bool ends_with_mad(const Instruction&);
     Words color_words() const;
     std::vector<Words> half_operands(const Instruction&);

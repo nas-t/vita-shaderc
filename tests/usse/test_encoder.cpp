@@ -1,5 +1,6 @@
 // Every instruction form is encoded, decoded again by the software model and
 // executed there on random numbers; the result is compared with plain C++.
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <random>
@@ -191,6 +192,16 @@ TEST(usse, "dot products and conditions") {
             Instruction c = make(Opcode::Cmov, out(2), {{pa(8)}, {pa(4), Lanes::XY}, {pa(6), Lanes::XY}}, 1);
             c.test = t;
             CHECK_EQUAL(m.run({c})[2], m.in[yes ? 4 : 6]);
+            // Four numbers with 16 bits, each with a test of its own: 0, -0, a positive and a negative one
+            Instruction four = make(Opcode::Cmov, out(2), {{pa(8)}, {pa(4), Lanes::XY}, {pa(6), Lanes::XY}}, 3);
+            four.half = true;
+            four.test = t;
+            Machine n = m;
+            n.in[8] = 0x80000000u;
+            n.in[9] = 0xbc003c00u;
+            const auto pick = [&](int lane) { static const bool taken[4][4] = {{true, true, false, false}, {false, false, true, true}, {false, true, false, true}, {true, true, false, true}}; return taken[int(t)][lane]; };
+            const std::vector<uint32_t> got = n.run({four});
+            for (int l = 0; l < 4; ++l) CHECK_EQUAL(got[size_t(2 + l / 2)] >> 16 * (l % 2) & 0xffff, n.in[(pick(l) ? 4 : 6) + l / 2] >> 16 * (l % 2) & 0xffff);
             for (int inverted = 0; inverted < 2; ++inverted) for (int predicate : {1, 5}) {
                 Instruction q = make(Opcode::Test, {Bank::Predicate, 0}, {{pa(8)}}), mov = make(Opcode::Mov, out(1), {{pa(5)}});
                 q.test = t;
@@ -297,6 +308,9 @@ TEST(usse, "every instruction under a condition") {
     std::vector<Instruction> all;
     for (Opcode o : {Opcode::Mul, Opcode::Add, Opcode::Frc, Opcode::Min, Opcode::Max}) all.push_back(make(o, out(0), {a, b}, 3));
     for (Opcode o : {Opcode::Mad, Opcode::Cmov}) all.push_back(make(o, out(0), {a, b, c}, 3));
+    all.push_back(all.back());
+    all.back().half = true;
+    all.back().s[1].lanes = all.back().s[2].lanes = Lanes::XY;
     for (Opcode o : {Opcode::Rcp, Opcode::Rsq, Opcode::Log, Opcode::Exp, Opcode::Mov, Opcode::MovPair}) all.push_back(make(o, out(0), {a}));
     for (Opcode o : {Opcode::And, Opcode::Or, Opcode::Xor, Opcode::Shl, Opcode::Shr, Opcode::Asr}) all.push_back(make(o, out(0), {a, b}));
     for (Opcode o : {Opcode::Imad, Opcode::Imad16}) all.push_back(make(o, out(0), {a, b, c}));
@@ -377,7 +391,7 @@ TEST(usse, "scheduling keeps the results") {
 
 TEST(usse, "code without copies has the same results") {
     Machine m;
-    size_t before = 0, behind = 0;
+    size_t before = 0, behind = 0, copies = 0, saved = 0;
     for (int round = 0; round < 3000; ++round) {
         std::vector<Instruction> c;
         for (int k = 0; k < 12; k += 2) c.push_back(make(Opcode::MovPair, temp(k), {{pa(k), Lanes::XY}}, 3));
@@ -409,8 +423,66 @@ TEST(usse, "code without copies has the same results") {
         behind += s.size();
         const std::vector<uint32_t> x = m.run(s), y = m.run(c);
         for (size_t k = 0; k < 4; ++k) CHECK(x[k] == y[k] || (std::isnan(as_float(x[k])) && std::isnan(as_float(y[k]))));
+        // Two copies or two equal operations for one pair
+        c.erase(std::remove_if(c.begin(), c.end(), [](const Instruction& i) { return i.op == Opcode::Xor; }), c.end()); // it makes numbers that are none
+        m.reals();
+        std::vector<Instruction> pairs = c;
+        join_copies(pairs);
+        for (const Instruction& i : pairs) { copies += i.op == Opcode::LoadInternal; }
+        saved += c.size() - pairs.size();
+        CHECK(m.run(pairs) == m.run(c));
     }
     CHECK(behind < before);
+    CHECK(copies > 100 && saved > copies + 10);
+}
+
+TEST(usse, "alpha from the last step of the colour") {
+    Machine m;
+    size_t joined = 0;
+    std::set<Opcode> seen;
+    for (int round = 0; round < 4000; ++round) {
+        std::vector<Instruction> c;
+        for (int n = 0; n < 3; ++n) {
+            c.push_back(make(Opcode::LoadInternal, {Bank::Internal, n}, {{pa(4 * n)}, {pa(4 * n + 2)}}, 7));
+            for (int k = 0; k < 4; ++k) c.back().sel[k] = uint8_t(k);
+        }
+        int last = 0;
+        const int steps = 1 + int(m.random() % 4);
+        for (int k = 0; k < steps; ++k) {
+            const Opcode ops[] = {Opcode::Mad, Opcode::Mul, Opcode::Add, Opcode::Min, Opcode::Max};
+            Instruction i = make(ops[m.random() % 5], {Bank::Internal, int(m.random() % 3)}, {}, 7);
+            i.wide = 1;
+            bool fits = true;
+            for (int s = 0; s < (i.op == Opcode::Mad ? 3 : 2); ++s) {
+                Operand& o = i.s[s];
+                const unsigned kind = m.random() % 4;
+                o.r = kind == 3 ? Reg{Bank::Constant, 2} : Reg{Bank::Internal, int(m.random() % 3)};
+                for (int l = 0; l < 4; ++l) o.pick[l] = uint8_t(kind == 3 ? int(m.random() % 1) + (i.op == Opcode::Min) : kind ? l : 1);
+                o.neg = m.random() % 5 == 0;
+                o.abs = m.random() % 5 == 0;
+                fits = fits && wide_operand(i.op, 1, s, o, 3);
+            }
+            if (!fits) { --k; continue; }
+            c.push_back(i);
+            last = i.d.n;
+        }
+        const int one = int(m.random() % 2), front = int(m.random() % 2);
+        Instruction color = make(Opcode::PackHalf, out(0), {{{Bank::Internal, last}}, {{Bank::Immediate, 0}}}, 7), alpha = make(Opcode::PackHalf, out(0), {{{Bank::Constant, 2}}, {{Bank::Constant, 2}}}, 8);
+        for (int k = 0; k < 4; ++k) color.sel[k] = uint8_t(std::min(k, 2));
+        for (uint8_t& k : alpha.sel) k = uint8_t(one);
+        c.push_back(front ? alpha : color);
+        c.push_back(front ? color : alpha);
+        m.reals();
+        std::vector<Instruction> s = c;
+        join_alpha(s, [](Reg, float&) { return false; });
+        CHECK(s.size() == c.size() || s.size() + 1 == c.size());
+        if (s.size() < c.size()) { ++joined; seen.insert(c[c.size() - 3].op); }
+        const std::vector<uint32_t> x = m.run(s), y = m.run(c);
+        CHECK(x[0] == y[0] && (x[1] & 0x7fffffffu) == (y[1] & 0x7fffffffu)); // the sign of 0 is free
+        CHECK_EQUAL(int(x[1] >> 16 & 0x7fff), one ? 0x3c00 : 0);
+    }
+    CHECK(joined > 500);
+    CHECK_EQUAL(seen.size(), size_t(5));
 }
 
 TEST(usse, "real numbers with up to four lanes") {

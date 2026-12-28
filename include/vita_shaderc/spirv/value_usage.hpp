@@ -44,6 +44,7 @@ public:
     bool used_from(int block, int position, Id, int w) const; // is read there or later in this block, or behind it
     int home(Id) const;                                     // the block that calculates it, -1: none
     const std::set<const Instruction*>& users(Id, int w) const;
+    int block(const Instruction* i) const { const auto b = block_of.find(i); return b == block_of.end() ? -1 : b->second; }
     int begin(int block) const { return begins[size_t(block)]; }
     int end(int block) const { return begins[size_t(block)] + int(f.blocks[size_t(block)].code.size()) - 1; }
     // Words of a variable an access may touch, for word w of the accessed value

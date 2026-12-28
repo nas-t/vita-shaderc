@@ -2,7 +2,10 @@
 // - a point (x, y, z, 1) takes its 1 from the instruction, not from a register,
 // - numbers that the next product needs in an internal register are calculated there,
 // - a result that is an output and an operand as well lies in the output only.
+// Also the alpha of an opaque colour, which the last step of the colour can write.
 #include <algorithm>
+#include <cstring>
+#include <functional>
 
 #include "vita_shaderc/usse/encoder.hpp"
 #include "vita_shaderc/usse/peephole.hpp"
@@ -277,7 +280,243 @@ bool outputs(Code& x) {
     return false;
 }
 
+// ---- alpha of an opaque colour ----
+
+using Value = std::function<bool(Reg, float&)>;
+
+bool number(const Reg& r, const Value& value, float& v) {
+    if (r.bank == Bank::Constant) { for (const ConstantPair& p : constant_bank) if (p.entry == r.n / 2) { v = p.value[r.n & 1]; return true; } return false; }
+    return value(r, v);
+}
+bool straight(const Operand& o) { return o.pick[0] == 0 && o.pick[1] == 1 && o.pick[2] == 2; }
+
+// Lets c[k], which writes three lanes, write 0 or 1 to the fourth one as well.
+bool fourth(Code& x, size_t k, int v, const Value& value, int depth = 0);
+
+// The same for what operand o of c[k] reads as its fourth lane
+bool fourth(Code& x, size_t k, Operand& o, int v, const Value& value, int depth) {
+    if (depth > 6 || o.r.bank != Bank::Internal || !straight(o) || o.neg) return false;
+    const int w = unit(o.r, 3), m = x.writer(k, unit(o.r, 0));
+    if (m < 0 || x.writer(k, unit(o.r, 1)) != m || x.writer(k, unit(o.r, 2)) != m || x.behind[size_t(m)].test(size_t(w))) return false;
+    for (size_t j = size_t(m) + 1; j < k; ++j) if (touches(x.e[j].writes, w)) return false;
+    if (x.c[size_t(m)].d != o.r || !fourth(x, size_t(m), v, value, depth + 1)) return false;
+    o.pick[3] = 3;
+    return true;
+}
+bool fourth(Code& x, size_t k, int v, const Value& value, int depth) {
+    Instruction i = x.c[k];
+    if (!i.wide || i.mask != 7 || i.predicate || i.secondary || (!i.half && i.d.bank != Bank::Internal)) return false;
+    auto done = [&]() { i.mask = 15; i.keep = false; x.c[k] = i; return true; };
+    Operand &a = i.s[0], &b = i.s[1];
+    // The first operand has numbers for every lane, the second one 1 behind x, y and z.
+    auto one = [&](Operand& o) { if (!straight(o) || o.neg || (!i.half && o.r.bank != Bank::Internal)) return false; o.pick[3] = 5; return true; };
+    auto any = [&](int s) {
+        // Only a lane that is read anyway: another one may hold anything, and 0 * infinity is no number.
+        for (int l = 0; l < 3; ++l) {
+            int pick[4] = {i.s[s].pick[0], i.s[s].pick[1], i.s[s].pick[2], i.s[s].pick[l]};
+            if (!complete_picks(i.op, s, pick, 4)) continue;
+            i.s[s].pick[3] = uint8_t(pick[3]);
+            return true;
+        }
+        return false;
+    };
+    switch (i.op) {
+    case Opcode::Mul: case Opcode::Add:
+        if (v) {
+            if (!straight(b) || (!i.half && b.r.bank != Bank::Internal)) std::swap(a, b);
+            if (!one(b) || (i.op == Opcode::Mul && a.neg)) return false;
+            a.pick[3] = i.op == Opcode::Mul ? 5 : 4;
+            return done();
+        }
+        if (i.op != Opcode::Mul) return false;
+        if (!straight(b) || (!i.half && b.r.bank != Bank::Internal)) std::swap(a, b);
+        if (b.neg) { b.neg = false; a.neg = !a.neg; }
+        if (!one(b) && !any(1)) return false;
+        a.pick[3] = 4;
+        return done();
+    case Opcode::Min: case Opcode::Max: {
+        if (a.neg) return false;
+        a.pick[3] = v ? 5 : 4;
+        if (v && one(b)) return done();
+        float limit = 0;
+        if (b.r.bank == Bank::Internal || i.half || b.pick[0] > 1 || b.pick[1] != b.pick[0] || b.pick[2] != b.pick[0] || b.neg || b.abs) return false;
+        if (!number({b.r.bank, (b.r.n & ~1) + b.pick[0]}, value, limit) || (i.op == Opcode::Min ? limit < float(v) : limit > float(v))) return false;
+        b.pick[3] = b.pick[0];
+        return done();
+    }
+    case Opcode::Mad: {
+        if (i.wide != 1) return false;
+        for (int s = 0; s < 2; ++s) {
+            const std::vector<Instruction> before = x.c;
+            i = before[k];
+            // 0 * something + v
+            if (i.s[s].r == i.s[2].r || i.s[s].r == i.s[1 - s].r) continue;
+            if (any(1 - s) && fourth(x, k, i.s[2], v, value, depth) && fourth(x, k, i.s[s], 0, value, depth)) return done();
+            x.c = before;
+        }
+        return false;
+    }
+    default: return false;
+    }
+}
+
+bool alpha(Code& x, const Value& value) {
+    for (size_t q = 0; q < x.c.size(); ++q) {
+        const Instruction& last = x.c[q];
+        float v = 0;
+        if (last.mask != 8 || last.predicate || last.secondary) continue;
+        if (last.op == Opcode::PackHalf) { if (!number(source(last, 3), value, v)) continue; }
+        else if (last.op == Opcode::Add && last.wide && last.half) {
+            // A number with 16 bits + 0
+            float zero = 1;
+            const Operand &a = last.s[0], &b = last.s[1];
+            if (last.d.bank == Bank::Internal || a.neg || a.abs || a.r.bank == Bank::Internal || b.r != Reg{Bank::Constant, 0} || b.pick[3] > 1 || !number({Bank::Constant, 0}, value, zero) || zero != 0) continue;
+            if (a.r == b.r) v = 0;
+            else if (a.r.bank == Bank::Constant || a.pick[3] > 3 || !value({a.r.bank, (a.r.n & ~1) + a.pick[3] / 2}, v)) continue;
+            else {
+                uint32_t bits;
+                std::memcpy(&bits, &v, 4);
+                bits = bits >> 16 * (a.pick[3] & 1) & 0xffff;
+                v = bits == 0x3c00 ? 1.0f : bits ? 2.0f : 0.0f;
+            }
+        } else continue;
+        if (v != 0 && v != 1) continue;
+        const Reg d = last.d;
+        // The other three lanes, in front of it or behind it
+        for (int way = 0; way < 2; ++way) {
+            size_t p = q;
+            bool found = false;
+            while (way ? p + 1 < x.c.size() : p > 0) {
+                p = way ? p + 1 : p - 1;
+                if (ends_block(x.c[p].op)) break;
+                if (touches(x.e[p].writes, unit(d) + 1)) { found = true; break; }
+                if (touches(x.e[p].reads, unit(d) + 1)) break;
+            }
+            if (!found) continue;
+            const std::vector<Instruction> before = x.c;
+            Instruction i = x.c[p];
+            bool ok = false;
+            if (i.op == Opcode::PackHalf && i.mask == 7 && i.d == d && !i.predicate && !i.secondary && i.s[0].r.bank == Bank::Internal && i.sel[0] == 0 && i.sel[1] == 1 && i.sel[2] == 2) {
+                Operand o;
+                o.r = i.s[0].r;
+                for (int l = 0; l < 4; ++l) o.pick[l] = uint8_t(l);
+                ok = fourth(x, p, o, int(v), value, 0);
+                i.mask = 15;
+                i.sel[3] = 3;
+                if (ok) x.c[p] = i;
+            } else if (i.wide && i.half && i.d == d) ok = fourth(x, p, int(v), value);
+            if (!ok) { x.c = before; continue; }
+            x.c.erase(x.c.begin() + long(q));
+            x.look();
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
+
+void join_alpha(std::vector<Instruction>& c, const std::function<bool(Reg, float&)>& value) {
+    Code x(c);
+    while (alpha(x, value)) {}
+}
+
+namespace {
+// The same operation for both registers of a pair, with operands from the same pairs
+bool both_lanes(const Instruction& a, const Instruction& b, Instruction& r) {
+    const auto single = [](const Instruction& i) {
+        return !i.wide && !i.half && !i.predicate && !i.secondary && (i.mask == 1 || i.mask == 2) && i.d.bank != Bank::Internal
+            && (i.op == Opcode::Mad || i.op == Opcode::Mul || i.op == Opcode::Add || i.op == Opcode::Min || i.op == Opcode::Max);
+    };
+    if (!single(a) || !single(b) || a.op != b.op || a.mask == b.mask || a.d.bank != b.d.bank || (a.d.n & ~1) != (b.d.n & ~1)) return false;
+    const Instruction &x = a.mask == 1 ? a : b, &y = a.mask == 1 ? b : a;
+    const int count = a.op == Opcode::Mad ? 3 : 2;
+    for (int swap = 0; swap < 2; ++swap) {
+        r = x;
+        r.mask = 3;
+        r.d.n &= ~1;
+        r.helpers = a.helpers || b.helpers;
+        bool ok = true;
+        for (int s = 0; s < count && ok; ++s) {
+            const Operand &p = x.s[s], &q = y.s[swap && s < 2 ? 1 - s : s];
+            const int first = p.lanes == Lanes::YY || p.lanes == Lanes::YX, second = q.lanes == Lanes::YY || q.lanes == Lanes::XY;
+            ok = p.r.bank != Bank::Internal && p.r.bank == q.r.bank && (p.r.n & ~1) == (q.r.n & ~1) && p.neg == q.neg && p.abs == q.abs && !(first && !second);
+            r.s[s].lanes = first ? Lanes::YY : second ? Lanes::XY : Lanes::XX;
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+} // namespace
+
+// Two copies of single words into the two registers of a pair are one instruction,
+// wherever the words come from. So are two equal operations with operands side by side.
+void join_copies(std::vector<Instruction>& c) {
+    struct Copy { Reg from, to; };
+    auto copy = [](const Instruction& i, Copy& r) {
+        const Operand& s = i.s[0];
+        if (i.predicate || i.secondary || i.half || s.neg || s.abs) return false;
+        if (i.op == Opcode::MovPair) {
+            if (i.mask != 1 && i.mask != 2) return false;
+            const int second = i.mask == 2, word = s.lanes == Lanes::YY || (s.lanes == Lanes::XY && second) || (s.lanes == Lanes::YX && !second);
+            r = {{s.r.bank, (s.r.n & ~1) + word}, {i.d.bank, (i.d.n & ~1) + second}};
+        } else if (i.op == Opcode::Mov || (i.op == Opcode::Or && i.s[1].r == Reg{Bank::Immediate, 0} && !i.inverted)) r = {s.r, i.d};
+        else return false;
+        const auto fits = [](Bank b) { return b == Bank::Temp || b == Bank::Primary || b == Bank::Output; };
+        return fits(r.to.bank) && (fits(r.from.bank) || r.from.bank == Bank::Secondary || r.from.bank == Bank::Constant);
+    };
+    Code x(c);
+    for (size_t k = 0; k < c.size(); ++k) {
+        for (size_t j = k + 1; j < c.size() && !ends_block(c[j].op); ++j) {
+            Instruction i;
+            if (!both_lanes(c[k], c[j], i)) continue;
+            const auto meet = [&](const std::vector<int>& p, const std::vector<int>& q) { return std::any_of(p.begin(), p.end(), [&](int u) { return touches(q, u); }); };
+            const auto apart = [&](size_t p, size_t q) { return !meet(x.e[p].writes, x.e[q].reads) && !meet(x.e[p].reads, x.e[q].writes) && !meet(x.e[p].writes, x.e[q].writes); };
+            bool up = !meet(x.e[k].writes, x.e[j].reads), down = up;
+            for (size_t q = k + 1; q < j; ++q) { up = up && apart(q, j); down = down && apart(q, k); }
+            if (!up && !down) continue;
+            c[up ? k : j] = i;
+            c.erase(c.begin() + long(up ? j : k));
+            x.look();
+            break;
+        }
+    }
+    for (size_t k = 0; k < c.size(); ++k) {
+        Copy a, b;
+        if (!copy(c[k], a)) continue;
+        const int first = unit(a.from), to = unit(a.to);
+        bool early = true, late = true; // the second one may go up, the first one down
+        std::vector<size_t> between;
+        for (size_t j = k + 1; j < c.size() && !ends_block(c[j].op) && (early || late); ++j) {
+            if (copy(c[j], b) && b.to == Reg{a.to.bank, a.to.n ^ 1}) {
+                const int second = unit(b.from), end = unit(b.to);
+                bool up = early && b.from != a.to, down = late && b.from != a.to;
+                for (size_t q : between) up = up && !touches(x.e[q].writes, second) && !touches(x.e[q].writes, end) && !touches(x.e[q].reads, end);
+                // Both words are read before one is written.
+                if (up || down) {
+                    Instruction i;
+                    i.op = Opcode::LoadInternal;
+                    i.mask = 3;
+                    i.d = {a.to.bank, a.to.n & ~1};
+                    const Copy l[2] = {a.to.n & 1 ? b : a, a.to.n & 1 ? a : b};
+                    for (int s = 0; s < 2; ++s) {
+                        i.s[s].r = {l[s].from.bank, l[s].from.n & ~1};
+                        i.sel[s] = uint8_t(2 * s + (l[s].from.n & 1));
+                    }
+                    i.sel[2] = i.sel[3] = i.sel[1];
+                    i.helpers = c[k].helpers || c[j].helpers;
+                    c[up ? k : j] = i;
+                    c.erase(c.begin() + long(up ? j : k));
+                    x.look();
+                    --k;
+                }
+                break;
+            }
+            between.push_back(j);
+            late = late && !touches(x.e[j].reads, to) && !touches(x.e[j].writes, to) && !touches(x.e[j].writes, first);
+        }
+    }
+}
 
 void shorten_transforms(std::vector<Instruction>& c) {
     Code x(c);

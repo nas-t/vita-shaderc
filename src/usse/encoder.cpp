@@ -53,14 +53,14 @@ int format(Part p) { static const int f[] = {0, 1, 3, 4, 5}; return f[int(p)]; }
 const char* const first_of_mad[] = {"xxxx", "yyyy", "zzzz", "wwww", "xyzw", "yzxw", "xyww", "zwxy", nullptr};
 const char* const second_of_mad[] = {"xxxx", "yyyy", "zzzz", "wwww", "xyzw", "xyyz", "yyww", "wyzw", nullptr};
 const char* const third_of_mad[] = {"xxxx", "yyyy", "zzzz", "wwww", "xyzw", "xzww", "xxyz", "xyzz", nullptr};
-const char* const second_of_others[] = {"xxxx", "yyyy", "zzzz", "wwww", "xyzw", "yzww", "xyzz", "xxyz", "xyxy", "xywz", "zxyw", "zwzw", "yzxz", "xxyy", "xzww", nullptr};
+const char* const second_of_others[] = {"xxxx", "yyyy", "zzzz", "wwww", "xyzw", "yzww", "xyzz", "xxyz", "xyxy", "xywz", "zxyw", "zwzw", "yzxz", "xxyy", "xzww", "xyz1", nullptr};
 
 const char* const three_lanes[] = {"xxx", "yyy", "zzz", "www", "xyz", "yzw", "xxy", "xyx", "yyx", "yyz", "zxy", "xzy", "yzx", "zyx", "zzy", nullptr};
 
 int choice(const char* const* table, const Operand& o, int lanes) {
     for (int k = 0; table[k]; ++k) {
         bool same = true;
-        for (int l = 0; l < lanes; ++l) same = same && (o.pick[l] == 4 ? o.r.bank != Bank::Internal && (table[k][l] == 'z' || table[k][l] == 'w') : table[k][l] == "xyzw"[o.pick[l]]);
+        for (int l = 0; l < lanes; ++l) same = same && (o.pick[l] == 4 ? o.r.bank != Bank::Internal && (table[k][l] == 'z' || table[k][l] == 'w') : o.pick[l] == 5 ? table[k][l] == '1' : table[k][l] == "xyzw"[o.pick[l]]);
         if (same) return k;
     }
     return -1;
@@ -107,7 +107,8 @@ bool complete_picks(Opcode op, int s, int (&pick)[4], int lanes) {
     // The straight order first
     for (int way = -1; way < 0 || table[way]; ++way) {
         const char* t = way < 0 ? "xyzw" : table[way];
-        auto number = [&](int l) { return t[l] == 'w' ? 3 : t[l] - 'x'; };
+        auto number = [&](int l) { return t[l] == '1' ? 5 : t[l] == 'w' ? 3 : t[l] - 'x'; };
+        if (way >= 0 && t[3] == '1' && (lanes < 4 || pick[3] != 5)) continue; // only for those who want it
         bool same = true;
         for (int l = 0; l < lanes; ++l) same = same && (pick[l] < 0 || pick[l] == number(l));
         if (!same) continue;
@@ -123,6 +124,7 @@ bool wide_operand(Opcode op, int form, int s, const Operand& o, int lanes) {
     // Measured: the third and fourth word of any other register read as 0, except in the
     // first operand of the operations that are not Mad.
     if ((mad || s == 1) && o.r.bank != Bank::Internal) for (int l = 0; l < lanes; ++l) if (o.pick[l] > 1 && (mad || o.pick[l] != 4)) return false;
+    if (mad) for (int l = 0; l < lanes; ++l) if (o.pick[l] == 5) return false;
     if (o.neg && s == (mad ? 0 : 1)) return false;
     if (mad && s == 0 && o.r.bank != Bank::Temp && o.r.bank != Bank::Internal && o.r.bank != Bank::Primary) return false;
     return choice(op, form, s, o, lanes) >= 0;
@@ -178,10 +180,10 @@ uint64_t encode(const Instruction& i, int offset) {
         else w = top(10) | skip | pred | bit(35) | dest_bank(i.d) | field(single7(i.d), 21) | field(single7(a.r), 7) | s1(a.r) | s2({Bank::Immediate, 0});
         break;
     case Opcode::Cmov: {
-        if (b.lanes != c.lanes || b.lanes == Lanes::YX || b.neg || b.abs || c.neg || c.abs) throw Error("internal error: operands of cmov");
+        if (b.lanes != c.lanes || (i.half && (i.mask != 3 || b.lanes != Lanes::XY)) || b.lanes == Lanes::YX || b.neg || b.abs || c.neg || c.abs) throw Error("internal error: operands of cmov");
         static const int test1[] = {0, 1, 0, 1}, test2[] = {0, 0, 1, 1};
-        w = top(7) | skip | pred | field(uint64_t(test2[int(i.test)]), 54) | field(1, 46) | field(5, 40) | field(uint64_t(test1[int(i.test)]), 39) | field(standard(b.lanes), 35)
-            | field(first_bank(a.r), 34) | field(i.mask, 24) | dest_bank(i.d) | field(pair6(i.d), 18) | field(pair6(a.r), 12) | field(pair6(b.r), 6) | pair6(c.r) | s1(b.r) | s2(c.r);
+        w = top(7) | skip | pred | field(uint64_t(test2[int(i.test)]), 54) | field(1, 46) | field(i.half ? 4 : 5, 40) | field(uint64_t(test1[int(i.test)]), 39) | field(standard(b.lanes), 35)
+            | field(first_bank(a.r), 34) | field(i.half ? 5 : i.mask, 24) | dest_bank(i.d) | field(pair6(i.d), 18) | field(pair6(a.r), 12) | field(pair6(b.r), 6) | pair6(c.r) | s1(b.r) | s2(c.r);
         break;
     }
     case Opcode::Rcp: case Opcode::Rsq: case Opcode::Log: case Opcode::Exp:

@@ -392,9 +392,15 @@ layout(std140, binding = 0) uniform Bones { mat4 bones[4]; vec4 color[4]; };
            "gl_Position = vec4(dot(m[0], vec4(p, 1.0)), dot(m[1], vec4(p, 1.0)), dot(m[2], vec4(p, 1.0)), dot(m[3], vec4(p, 1.0)));\nt = vec2(dot(bones[2][0], vec4(a.xyz, 1.0)), dot(bones[2][1], vec4(a.xyz, 1.0))); o = u; q = b;", 1e-3f);
     vertex("position is an operand too", "vec4 p = m * a; gl_Position = vec4(p.xy, p.z * 2.0 - p.w, p.w); o = vec4(p.w * s, p.z / (abs(p.w) + 1.0), p.xy * u.xy); q = p.www * b; t = p.xy * p.w;", 1e-3f);
     vertex("fog from the position", "vec4 p = m * vec4(a.xyz, 1.0); gl_Position = p; o = vec4(clamp((p.z - u.x) * u.y, 0.0, 1.0), p.w - s, 0.0, 1.0); q = n * b; t = uv;", 1e-3f);
+    vertex("widened by w", "vec4 p = m * vec4(a.xyz, 1.0); o = vec4(u.x * p.w / (u.y * p.w + 9.0 - p.z * 0.01), p.w, u.zw * p.w); q = b; t = uv.yx; gl_Position = vec4(p.xy, 2.0 * p.z + p.w, p.w);", 1e-3f);
+    vertex("copies of any word", "gl_Position = a.wzyx; o = vec4(b.z, u.x, a.x, uv.y); q = vec3(b.y, uv.x, u.w); t = vec2(u.y, a.w);");
     vertex("choice of corners", "gl_Position = vec4(a.x > 0.0 ? 1.0 : 0.0, 0.0 < a.y ? u.x : u.y, a.z <= b.z ? 0.5 : a.z, 1.0); o = vec4(a.w < b.x ? a.x : b.y, b.y >= s ? 1.0 : 0.0, 0.5 < a.x ? 2.0 : 0.25, a.x <= 0.0 ? 0.0 : 1.0); q = b; t = uv;");
     for (const char* e : {"a.x < b.x ? 1.0 : 0.0", "a.x <= b.x ? u.x : u.y", "0.25 < a.y ? a.z : b.z", "a.x > b.y ? 0.0 : a.w", "s >= a.x ? 1.0 : 2.0", "a.x < a.x ? 1.0 : 0.0", "a.x <= a.x ? 1.0 : 0.0"})
         fragment(std::string("choice, ") + e, std::string("o = vec4(") + e + ", (" + e + ") + 1.0, a.xy);");
+    // Whole numbers are tiny or no numbers at all as real ones, and copies must not change them.
+    fragment("exchanged whole numbers", "int x = i.x, y = i.w; uint p = k.x + 0x7fc00000u, q = k.w + 0xff800001u; for (int j = 0; j < i.z * i.z + 3; j++) { int t = x + j; x = y; y = t; uint r = p; p = q; q = r + 1u; } "
+             "o = vec4(x, y, p & 0xffffu, q >> 16) / 256.0;");
+    fragment("whole numbers in two pairs", "ivec2 x = ivec2(i.y, i.w), y = ivec2(k.z, i.x); if (a.x > 0.0) { x = ivec2(i.w, k.x); y = x.yx; } o = vec4(x, y) / 16.0;");
     fragment("choice of vectors", "o = mix(a, b, lessThan(a, b)) + mix(u, w, greaterThan(a, vec4(0.0)));");
     // Between 16 and 32 bits, and colours with sums of uniforms
     const std::string medium = "#version 450\nprecision mediump float;\nlayout(location = 0) in highp vec4 a;\nlayout(location = 1) in highp vec4 b;\nlayout(location = 2) in highp vec2 uv;\nlayout(location = 0) out vec4 o;\n"
@@ -407,6 +413,22 @@ layout(std140, binding = 0) uniform Bones { mat4 bones[4]; vec4 color[4]; };
     half("coordinates from a texel", "vec4 c = texture(tex3, uv); highp vec2 at = uv + (c.rg - 0.5) * 0.125; o = texture(tex3, at) * u + vec4(c.b * a.xyz, 0.0);");
     half("numbers with 32 bits in a colour", "vec4 c = texture(tex, uv); highp vec3 l = a.xyz * b.x + u.xyz; o = vec4(c.rgb * l + w.rgb, c.a * (a.w * s + b.w));");
     half("colour into numbers with 32 bits", "vec4 c = texture(tex, uv) * u + w; highp vec4 r = a * c + b; o = r * r + a;");
+    // Choices between uniforms, tested with 16 bits
+    for (const char* e : {"c.r > 0.5", "c.g <= s", "0.4 < c.b", "u.x >= c.a", "c.r > c.g", "abs(1.0 - c.r) < 0.6", "c.r - 0.5 > 0.0", "a.x > c.r", "c.r == 0.0", "c.r != c.r"})
+        half(std::string("uniforms chosen by a texel, ") + e, std::string("vec4 c = texture(tex3, uv); vec4 k = ") + e + " ? u : w; o = vec4(c.rgb * k.rgb + v.rgb, k.a);");
+    half("chosen number in a sum", "vec4 c = texture(tex3, uv); vec4 d = texture(tex, uv); vec4 r = vec4(clamp(u.rgb + (c.r - d.r > 0.1 ? 0.75 : 0.0), 0.0, 1.0), d.a); r.rgb = mix(r.rgb, w.rgb, c.g); o = r;");
+    half("chosen number, scaled", "vec4 c = texture(tex3, uv); o = vec4(c.rgb * (u.rgb * (c.a < 0.6 ? s : 1.0) - w.rgb), abs(c.g < 0.5 ? -1.0 : 0.5));");
+    half("two choices by one number", "vec4 c = texture(tex3, uv); float d = c.r - 0.5; vec4 k = d > 0.0 ? u : w; vec4 l = d < 0.0 ? v : u; o = c * k + l * d;");
+    half("opaque colours", "vec4 c = texture(tex3, uv); highp vec3 l = a.xyz * b.xyz + u.xyz; o = vec4(l * (b.w * s + w.x), 1.0);");
+    half("opaque sum", "highp vec3 l = a.xyz * b.xyz + u.xyz; highp vec3 k = b.zxy * l + w.xyz; o = vec4(l * k.x + a.yzx, 1.0);");
+    half("opaque texel", "vec4 c = texture(tex3, uv); o = vec4(c.rgb * u.rgb + c.gbr * w.rgb, 1.0);");
+    half("texel without alpha", "vec4 c = texture(tex3, uv); o = vec4(clamp(c.rgb + w.rgb, 0.0, 1.0) * c.rgb, 0.0);");
+    half("opaque, with limits", "highp vec3 l = a.xyz * b.xyz + u.xyz; o = vec4(max(min(l, 1.0), 0.0), 1.0);");
+    half("the same colour everywhere", "o = vec4(u.xyz, w.y);");
+    half("the same colour everywhere, with limits", "o = vec4(clamp(u.zyx + v.xyz, 0.0, 1.0), 0.0);");
+    half("coordinates in another order", "highp vec3 p = a.xyz * 0.25 + 0.5; o = texture(tex3, p.yz) * u + texture(tex3, p.zx) * w + texture(tex3, p.xy);");
+    half("two conditions", "vec4 c = texture(tex3, uv); vec4 k = c.r > 0.5 && c.g < 0.5 ? u : w; o = c * k;");
+    half("choice for each lane", "vec4 c = texture(tex3, uv); o = c * mix(u, w, lessThan(c, vec4(0.5)));");
     half("uniform chosen by a number", "vec4 c = texture(tex, uv); vec4 k = a.x < s ? u : w; o = vec4(c.rgb * k.rgb + v.rgb, k.a);");
     }
     group = "GLSL ES 1.00";

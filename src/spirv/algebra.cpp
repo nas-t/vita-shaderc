@@ -21,6 +21,10 @@ public:
     void run() {
         index();
         for (const Block& b : f.blocks) for (const Instruction& i : b.code) if (i.op == spv::OpDot) ++dots[unsigned_pair(i.ops[0], i.ops[1])]; else if (i.op == spv::OpExtInst && i.ops[0] == m.glsl && i.ops[1] == GLSLstd450Reflect) ++dots[unsigned_pair(i.ops[2], i.ops[3])];
+        each([&](const Instruction& i) { choice(i); });
+        drop_unused();
+        each([&](const Instruction& i) { test(i); });
+        drop_unused();
         each([&](const Instruction& i) { roots(i); });
         share();
         each([&](const Instruction& i) { product(i); });
@@ -81,13 +85,15 @@ private:
         out.push_back(i);
         return i.id;
     }
-    Id one(Id type) {
-        for (const auto& c : m.constants) if (c.second.op == spv::OpConstant && c.second.type == type && c.second.ops[0] == 0x3f800000u) return c.first;
+    Id one(Id type) { return number(type, 0x3f800000u); }
+    Id zero(Id type) { return number(type, 0); }
+    Id number(Id type, uint32_t bits) {
+        for (const auto& c : m.constants) if (c.second.op == spv::OpConstant && c.second.type == type && c.second.ops[0] == bits) return c.first;
         Instruction i;
         i.op = spv::OpConstant;
         i.type = type;
         i.id = m.bound++;
-        i.ops = {0x3f800000u};
+        i.ops = {bits};
         m.value_type[i.id] = type;
         m.constants[i.id] = i;
         return i.id;
@@ -118,6 +124,100 @@ private:
     Id dot(Id a, Id b) {
         const auto p = unsigned_pair(a, b);
         return emit(spv::OpDot, m.type_of(a).element, {p.first, p.second});
+    }
+    // The constant behind a vector whose lanes are all alike
+    Id repeated(Id id) const {
+        const Instruction* d = definition(id);
+        if (d && d->op == spv::OpCompositeConstruct && std::all_of(d->ops.begin(), d->ops.end(), [&](Id x) { return x == d->ops[0]; })) return d->ops[0];
+        const auto c = m.constants.find(id);
+        if (c != m.constants.end() && c->second.op == spv::OpConstantComposite && std::all_of(c->second.ops.begin(), c->second.ops.end(), [&](Id x) { return x == c->second.ops[0]; })) return c->second.ops[0];
+        return id;
+    }
+    // What follows a choice between two values that are the same for all pixels is
+    // calculated for both of them, once: (c ? a : b) + d is c ? a + d : b + d.
+    void choice(const Instruction& i) {
+        const uint32_t k = i.op == spv::OpExtInst && i.ops[0] == m.glsl ? i.ops[1] : 0;
+        const bool plain = i.op == spv::OpFAdd || i.op == spv::OpFSub || i.op == spv::OpFMul || i.op == spv::OpVectorTimesScalar || i.op == spv::OpFNegate;
+        const bool other = k == GLSLstd450FClamp || k == GLSLstd450NClamp || k == GLSLstd450FMin || k == GLSLstd450NMin || k == GLSLstd450FMax || k == GLSLstd450NMax || k == GLSLstd450FAbs;
+        const size_t from = other ? 2 : 0;
+        const Instruction* chosen = nullptr;
+        size_t at = 0;
+        bool ok = (plain || other) && !precise(i.id);
+        for (size_t o = from; ok && o < i.ops.size(); ++o) {
+            if (is_steady(i.ops[o])) continue;
+            const Instruction* d = inner(i.ops[o]);
+            if (chosen || !d || d->op != spv::OpSelect || !is_steady(d->ops[1]) || !is_steady(d->ops[2])) ok = false;
+            else { chosen = d; at = o; }
+        }
+        if (!ok || !chosen) { out.push_back(i); return; }
+        const Instruction c = *chosen;
+        Id x[2];
+        for (size_t s = 0; s < 2; ++s) {
+            std::vector<uint32_t> ops = i.ops;
+            ops[at] = c.ops[s + 1];
+            x[s] = emit(i.op, i.type, ops);
+        }
+        // A vector times a chosen number has more lanes than the condition.
+        Id condition = c.ops[0];
+        const int lanes = m.words(i.type), had = m.words(m.value_type.at(condition));
+        if (lanes != had) {
+            Id type = 0;
+            for (const auto& t : m.types) if (t.second.kind == Type::Vector && t.second.count == lanes && m.type(t.second.element).kind == Type::Bool) type = t.first;
+            if (had != 1 || !type) { out.push_back(i); return; }
+            condition = emit(spv::OpCompositeConstruct, type, std::vector<uint32_t>(size_t(lanes), condition));
+        }
+        emit(spv::OpSelect, i.type, {condition, x[0], x[1]}, i.id);
+        steady.erase(i.id);
+    }
+    // a < b ? x : y with mediump numbers and values that are the same for all pixels
+    // is b - a <= 0 ? y : x, which the hardware does in one instruction with 16 bits.
+    void test(const Instruction& i) {
+        if (i.op != spv::OpSelect) { out.push_back(i); return; }
+        const Type& t = m.type(i.type);
+        if (m.stage != Stage::Fragment || (t.kind != Type::Float && (t.kind != Type::Vector || m.type(t.element).kind != Type::Float)) || !is_steady(i.ops[1]) || !is_steady(i.ops[2])) { out.push_back(i); return; }
+        const Id one_condition = repeated(i.ops[0]);
+        const Instruction* c = definition(one_condition);
+        auto medium = [&](Id x) { return m.is_constant(x) || m.has(x, spv::DecorationRelaxedPrecision); };
+        if (!c || m.words(m.value_type.at(one_condition)) != 1 || c->ops.size() != 2 || !medium(c->ops[0]) || !medium(c->ops[1]) || is_steady(one_condition)) { out.push_back(i); return; }
+        Id a = c->ops[0], b = c->ops[1];
+        bool swap = false; // the values
+        spv::Op op = spv::OpFOrdLessThanEqual;
+        switch (c->op) {
+        case spv::OpFOrdLessThan: case spv::OpFUnordLessThan: std::swap(a, b); swap = true; break;
+        case spv::OpFOrdGreaterThan: case spv::OpFUnordGreaterThan: swap = true; break;
+        case spv::OpFOrdLessThanEqual: case spv::OpFUnordLessThanEqual: break;
+        case spv::OpFOrdGreaterThanEqual: case spv::OpFUnordGreaterThanEqual: std::swap(a, b); break;
+        case spv::OpFOrdEqual: case spv::OpFUnordEqual: op = spv::OpFOrdEqual; break;
+        case spv::OpFOrdNotEqual: case spv::OpFUnordNotEqual: op = spv::OpFOrdEqual; swap = true; break;
+        default: out.push_back(i); return;
+        }
+        const Id number = m.value_type.at(a), truth = c->type;
+        const bool before = relaxed;
+        relaxed = true;
+        const Id difference = constant(b) == 0 ? a : emit(spv::OpFSub, number, {a, b});
+        relaxed = before;
+        Id condition = emit(op, truth, {difference, zero(number)});
+        const int lanes = m.words(i.type);
+        if (lanes > 1) condition = emit(spv::OpCompositeConstruct, m.value_type.at(i.ops[0]), std::vector<uint32_t>(size_t(lanes), condition));
+        emit(spv::OpSelect, i.type, {condition, i.ops[swap ? 2 : 1], i.ops[swap ? 1 : 2]}, i.id);
+    }
+    // The bits of a constant without its sign, -1: none
+    int64_t constant(Id id) const {
+        const auto c = m.constants.find(id);
+        return c != m.constants.end() && c->second.op == spv::OpConstant ? int64_t(c->second.ops[0] & 0x7fffffffu) : -1;
+    }
+    void drop_unused() {
+        for (bool again = true; again;) {
+            again = false;
+            for (Block& b : f.blocks) for (size_t k = b.code.size(); k-- > 0;) {
+                const Instruction& i = b.code[k];
+                const bool pure = i.op == spv::OpSelect || (i.op >= spv::OpVectorShuffle && i.op <= spv::OpCompositeInsert) || (i.op >= spv::OpSNegate && i.op <= spv::OpDot) || (i.op >= spv::OpLogicalEqual && i.op <= spv::OpFUnordGreaterThanEqual);
+                if (!pure || uses.count(i.id)) continue;
+                b.code.erase(b.code.begin() + long(k));
+                again = true;
+            }
+            if (again) index();
+        }
     }
     // normalize, length and distance with separate steps, which others may share
     void roots(const Instruction& i) {

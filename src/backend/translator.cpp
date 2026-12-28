@@ -722,13 +722,15 @@ void Generator::finish() {
             if (jumped && i.op == Opcode::Sample && !i.lod) warn("a texture is read with automatic level behind a branch, in a program that discards pixels or writes the depth; this has stopped the GPU, textureLod is safer");
         }
     }
+    const std::function<bool(Reg, float&)> value = [&](Reg r, float& v) { return known(r, v); };
     auto complete = [&](std::vector<usse::Instruction>& c) {
         if (&c != &constant_body && fragment) usse::guide_helpers(c);
         if (options.optimize) { usse::fold_unpacks(c); usse::join_tests(c); }
+        if (&c != &constant_body && options.optimize && options.half && options.wide && fragment) usse::join_alpha(c, value);
         if (&c != &constant_body && options.optimize && options.wide) usse::shorten_transforms(c);
         if (&c != &constant_body && options.optimize && options.half && options.wide) usse::through_internal(c);
         if (options.schedule) usse::schedule(c);
-        if (&c != &constant_body && options.optimize && options.wide) usse::pair_up(c);
+        if (&c != &constant_body && options.optimize && options.wide) { usse::pair_up(c); usse::join_copies(c); }
         usse::finish(c);
     };
     if (data_words() > layout.data_words) return; // this translation is repeated with more room
@@ -740,15 +742,18 @@ void Generator::finish() {
         if (fragment) usse::guide_helpers(raw);
         usse::fold_unpacks(raw);
         usse::join_tests(raw);
+        if (options.half && fragment) usse::join_alpha(raw, value);
         std::vector<usse::Instruction> plain = raw;
         if (options.half) usse::through_internal(plain);
         usse::arrange(plain, effort);
+        usse::join_copies(plain);
         usse::finish(plain);
         if (plain.size() < body.size()) body = plain;
         // What shortens the chains may stand in the way of joining instructions.
         usse::shorten_transforms(raw);
         if (options.half) usse::through_internal(raw);
         usse::arrange(raw, effort);
+        usse::join_copies(raw);
         usse::finish(raw);
         if (raw.size() < body.size()) body = raw;
     };
@@ -780,7 +785,7 @@ void Generator::finish() {
     if (options.optimize && options.half && fragment && out.phases == 1) {
         auto constant = [&](float v) { const uint32_t h = half_bits(v); return e.literal(h | h << 16); };
         bool early_half = false;
-        if (e.data.base + e.data.used + 8 <= usse::max_secondary && usse::half_sums(half, constant, [&](Reg r, float& v) { return known(r, v); }, last_texture, early_half)) {
+        if (e.data.base + e.data.used + 8 <= usse::max_secondary && usse::half_sums(half, constant, value, last_texture, early_half)) {
             complete(half);
             // Waiting costs less than reading texels with 32 bits.
             auto work = [](const std::vector<usse::Instruction>& c) { return std::count_if(c.begin(), c.end(), [](const usse::Instruction& i) { return i.op != Opcode::Wait; }); };

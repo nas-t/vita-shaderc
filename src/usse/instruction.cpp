@@ -116,7 +116,7 @@ Effects effects(const Instruction& i) {
             if (!(i.mask >> k & 1)) continue;
             if (i.s[0].r.bank == Bank::Internal) e.reads.push_back(unit(i.s[0].r, i.sel[k]));
             else { const Reg& p = i.s[i.sel[k] >> 1].r; read({p.bank, (p.n & ~1) + (i.sel[k] & 1)}); }
-            if (i.op == Opcode::LoadInternal) e.writes.push_back(unit(i.d, k));
+            if (i.op == Opcode::LoadInternal) { if (i.d.bank == Bank::Internal) e.writes.push_back(unit(i.d, k)); else write({i.d.bank, (i.d.n & ~1) + k}); }
         }
         if (i.op == Opcode::PackHalf && ((i.mask & 3) == 1 || (i.mask & 3) == 2)) read(i.d); // the other half stays
         if (i.op == Opcode::PackHalf && ((i.mask & 12) == 4 || (i.mask & 12) == 8)) read({i.d.bank, i.d.n + 1});

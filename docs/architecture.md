@@ -33,6 +33,8 @@ There is no intermediate representation of our own. `backend/value_mapping` is a
    only multiply texels by small numbers and add them, calculate with 16 bits (`backend/half_values.cpp`).
    Arithmetic that is marked as `mediump` in a fragment shader also takes 16 bits, four lanes in one instruction
    (`backend/relaxed_values.cpp`). `--no-mediump` calculates it with 32 bits.
+   A choice between uniforms by such a number is one instruction, and what follows it is calculated for both values in
+   the secondary program (`choice` and `test` in `spirv/algebra.cpp`). A colour that is the same everywhere is packed there.
    In a shader that discards pixels, `order_discards` calculates first what decides about that, so that the rest,
    above all textures, can move behind the `kill`.
 5. **Simplification** (`usse/peephole`). Copies and instructions without a use go. Then everything that decides about a
@@ -49,6 +51,8 @@ There is no intermediate representation of our own. `backend/value_mapping` is a
    `usse/transforms` shortens chains of dot products: a point (x, y, z, 1) takes its 1 from the instruction, the words of
    the next point are calculated in the internal register itself, the same point is loaded once, and a result that is an
    output and an operand lies in the output only.
+   In the same file, `join_alpha` lets the last step of a colour write a constant alpha of 0 or 1 as well, and `join_copies`
+   makes one instruction of two copies, or of two equal operations, whose results are the two registers of a pair.
    `join_tests` calculates max(x, 0) and its test in one instruction.
    `usse::output_steps` lets the last step write the colour with 16 bits itself, `usse::discard_early` moves work that only
    the colour needs behind the `kill`, and `usse::share_places` gives the temporaries new places, so that fewer are used.

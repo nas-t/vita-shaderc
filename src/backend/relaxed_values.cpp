@@ -4,6 +4,8 @@
 // where they are calculated, and 32-bit values are packed where they are first read.
 #include <algorithm>
 #include <cmath>
+#include <set>
+#include <tuple>
 
 #include "vita_shaderc/backend/generator.hpp"
 #include "vita_shaderc/usse/encoder.hpp"
@@ -50,9 +52,25 @@ int Generator::color_lane(Id id, int w) const {
 }
 
 // Can this user of a word read 16 bits?
-bool Generator::reads_half(const Instruction* u, Id id, int w) const {
-    if (u->op == spv::OpSelect) return false; // its values are uniforms, and it tests with 32 bits
+bool Generator::reads_half(const Instruction* u, Id id, int w) {
+    if (u->op == spv::OpSelect) { const auto t = half_tests.find(u); return t != half_tests.end() && t->second == id; } // its values are uniforms
+    if (half_test(u)) return true;
     return relaxed.count(u) || (u->op == spv::OpReturn && color_lane(id, w) >= 0);
+}
+
+bool Generator::half_test(const Instruction* c) {
+    if (c->op != spv::OpFOrdLessThanEqual && c->op != spv::OpFOrdEqual) return false;
+    const Words& x = map.of(c->ops[0]);
+    const Words& zero = map.of(c->ops[1]);
+    if (x.size() != 1 || x[0].kind != Word::Value || is_uniform(x[0]) || x[0].neg || x[0].abs || zero[0].kind != Word::Constant || (zero[0].bits & 0x7fffffffu)) return false;
+    const auto& users = use.users(c->id, 0);
+    return users.size() == 1 && (*users.begin())->op == spv::OpSelect && relaxed.count(*users.begin()) && use.block(*users.begin()) == use.block(c);
+}
+// Such a number fills all lanes, since each lane of the choice tests its own.
+bool Generator::only_tested(const Instruction& i) {
+    if (m.words(i.type) != 1) return false;
+    const auto& users = use.users(i.id, 0);
+    return !users.empty() && std::all_of(users.begin(), users.end(), [&](const Instruction* u) { return half_test(u); });
 }
 
 void Generator::find_relaxed_values() {
@@ -109,7 +127,7 @@ void Generator::find_relaxed_values() {
                 const std::vector<int> lanes = needed_lanes(*r);
                 bool near = lanes.size() > 2, all = true;
                 for (int w : lanes) {
-                    for (const Instruction* u : use.users(r->id, w)) { near = near || kept.count(u) || (u->op == spv::OpReturn && reads_half(u, r->id, w)); all = all && relaxed.count(u); }
+                    for (const Instruction* u : use.users(r->id, w)) { near = near || kept.count(u) || half_test(u) || (u->op == spv::OpReturn && reads_half(u, r->id, w)); all = all && relaxed.count(u); }
                     for (const Word& x : use.operands(*r, w)) {
                         const Instruction* d = x.kind == Word::Value ? map.definition(x.id) : nullptr;
                         near = near || (d && (kept.count(d) || relaxed_texels.count(x.id)));
@@ -123,6 +141,16 @@ void Generator::find_relaxed_values() {
     }
     if (relaxed.empty() && std::none_of(texels.begin(), texels.end(), [&](const Instruction* t) { return relaxed_texels.count(t->id) && m.has(t->id, spv::DecorationRelaxedPrecision); })) relaxed_texels.clear();
     use.relaxed = relaxed;
+    // The comparisons soon become part of the choices.
+    for (const Instruction* r : relaxed) if (use.needed(*r) && only_tested(*r)) tested.insert(r);
+    std::map<const Instruction*, Id> tests;
+    for (const Instruction* r : relaxed) {
+        if (r->op != spv::OpSelect) continue;
+        const Word c = map.of(r->ops[0]).at(0);
+        const Instruction* t = c.kind == Word::Value ? map.definition(c.id) : nullptr;
+        if (t && half_test(t)) tests[r] = map.of(t->ops[0]).at(0).id;
+    }
+    half_tests = std::move(tests);
 }
 
 // Everything that needs the result of Usage::fuse()
@@ -468,10 +496,14 @@ bool Generator::relaxed_operation(const Instruction& i) {
     }
     if (!relaxed.count(&i)) return false;
     const std::vector<int> lanes = needed_lanes(i);
-    const std::vector<Words> w = half_operands(i);
+    std::vector<Words> w = half_operands(i);
     const int shift = lane_of(i.id);
     int mask = 0;
     for (int l : lanes) mask |= 1 << (l + shift);
+    if (tested.count(&i)) {
+        for (Words& x : w) x = Words(4, x[size_t(shift)]);
+        mask = 15;
+    }
     bool keep;
     const Reg d = half_target(i, keep);
     half_places[i.id] = d;
@@ -488,16 +520,43 @@ bool Generator::relaxed_operation(const Instruction& i) {
         break;
     }
     case spv::OpSelect: {
-        e.predicate(0, condition(map.of(i.ops[0]).at(0)));
-        for (size_t o = 2; o-- > 0;) {
+        const Word c = map.of(i.ops[0]).at(0);
+        Reg from[2];
+        for (size_t o = 0; o < 2; ++o) {
             Words all = w[o];
             for (int l = 0; l < 4; ++l) if (!(mask >> l & 1)) all[size_t(l)] = w[o][size_t(lanes[0] + shift)];
+            from[o] = packed_uniforms(all, nullptr);
+        }
+        const Instruction* test = c.kind == Word::Value && use.fused(c.id, c.index) ? map.definition(c.id) : nullptr;
+        if (test && half_tests.count(&i)) {
+            const Word x = map.of(test->ops[0]).at(0);
+            Reg r;
+            if (tested.count(map.definition(x.id))) r = half_places.at(x.id);
+            else {
+                // One lane of something with others
+                Half h = half_source(Words(4, x));
+                r = e.scratch(2)[0];
+                half_copy(r, 15, h, false);
+            }
+            usse::Instruction x2;
+            x2.op = Opcode::Cmov;
+            x2.half = true;
+            x2.mask = 3;
+            x2.test = test->op == spv::OpFOrdEqual ? usse::Test::Eq : usse::Test::Le;
+            x2.d = d;
+            x2.s[0].r = r;
+            for (size_t o = 0; o < 2; ++o) { x2.s[o + 1].r = from[c.neg ? 1 - o : o]; x2.s[o + 1].lanes = usse::Lanes::XY; }
+            e.emit(x2);
+            break;
+        }
+        e.predicate(0, condition(c));
+        for (size_t o = 2; o-- > 0;) {
             usse::Instruction x;
             x.op = Opcode::MovPair;
             x.half = true;
             x.mask = 3;
             x.d = d;
-            x.s[0].r = packed_uniforms(all, nullptr);
+            x.s[0].r = from[o];
             x.s[0].lanes = usse::Lanes::XY;
             x.predicate = o ? 0 : 1;
             e.emit(x);
@@ -553,6 +612,13 @@ void Generator::unpack_for_others(const Instruction& i) {
 // Returns false if the colour has no 16-bit parts yet.
 bool Generator::write_half_color() {
     Words w = color_words();
+    if (options.optimize && options.half && e.uniform_code && out.phases == 1 && std::all_of(w.begin(), w.end(), [&](const Word& x) { return is_uniform(x) || x.kind == Word::Undefined; })) {
+        // The same colour everywhere: one instruction packs words from two pairs, more are packed once.
+        std::set<std::tuple<int, Id, int>> places;
+        for (const Word& x : w) if (x.kind != Word::Undefined) places.insert(x.kind == Word::Constant ? std::tuple(0, Id(x.bits), 0) : std::tuple(1, x.id, x.index / 2));
+        const bool numbers = std::all_of(places.begin(), places.end(), [](const auto& x) { return !std::get<0>(x); });
+        if (places.size() > 2 && !numbers) { finish_half_color(packed_uniforms(w, nullptr)); return true; }
+    }
     if (std::none_of(w.begin(), w.end(), [&](const Word& x) { return x.kind == Word::Value && is_half(x.id); })) return false;
     const Reg first{Bank::Primary, 0};
     int written = 0;
