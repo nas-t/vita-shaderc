@@ -384,6 +384,31 @@ layout(std140, binding = 0) uniform Bones { mat4 bones[4]; vec4 color[4]; };
         group = "probe";
         for (std::string line; std::getline(file, line);) if (!line.empty()) fragment(line, line.find(';') == std::string::npos ? "o = vec4(" + line + ");" : line);
     }
+    group = "chains";
+    {
+    // Points through several matrices, whose results are outputs and operands
+    vertex("point through two matrices", "vec4 p = vec4(vec4(a.xyz, 1.0) * bones[0]); gl_Position = vec4(p.xyz, 1.0) * m; o = p; q = b; t = uv;", 1e-3f);
+    vertex("point through 3x4 and 4x4", "vec3 p = vec3(dot(bones[1][0], vec4(a.xyz, 1.0)), dot(bones[1][1], vec4(a.xyz, 1.0)), dot(bones[1][2], vec4(a.xyz, 1.0)));\n"
+           "gl_Position = vec4(dot(m[0], vec4(p, 1.0)), dot(m[1], vec4(p, 1.0)), dot(m[2], vec4(p, 1.0)), dot(m[3], vec4(p, 1.0)));\nt = vec2(dot(bones[2][0], vec4(a.xyz, 1.0)), dot(bones[2][1], vec4(a.xyz, 1.0))); o = u; q = b;", 1e-3f);
+    vertex("position is an operand too", "vec4 p = m * a; gl_Position = vec4(p.xy, p.z * 2.0 - p.w, p.w); o = vec4(p.w * s, p.z / (abs(p.w) + 1.0), p.xy * u.xy); q = p.www * b; t = p.xy * p.w;", 1e-3f);
+    vertex("fog from the position", "vec4 p = m * vec4(a.xyz, 1.0); gl_Position = p; o = vec4(clamp((p.z - u.x) * u.y, 0.0, 1.0), p.w - s, 0.0, 1.0); q = n * b; t = uv;", 1e-3f);
+    vertex("choice of corners", "gl_Position = vec4(a.x > 0.0 ? 1.0 : 0.0, 0.0 < a.y ? u.x : u.y, a.z <= b.z ? 0.5 : a.z, 1.0); o = vec4(a.w < b.x ? a.x : b.y, b.y >= s ? 1.0 : 0.0, 0.5 < a.x ? 2.0 : 0.25, a.x <= 0.0 ? 0.0 : 1.0); q = b; t = uv;");
+    for (const char* e : {"a.x < b.x ? 1.0 : 0.0", "a.x <= b.x ? u.x : u.y", "0.25 < a.y ? a.z : b.z", "a.x > b.y ? 0.0 : a.w", "s >= a.x ? 1.0 : 2.0", "a.x < a.x ? 1.0 : 0.0", "a.x <= a.x ? 1.0 : 0.0"})
+        fragment(std::string("choice, ") + e, std::string("o = vec4(") + e + ", (" + e + ") + 1.0, a.xy);");
+    fragment("choice of vectors", "o = mix(a, b, lessThan(a, b)) + mix(u, w, greaterThan(a, vec4(0.0)));");
+    // Between 16 and 32 bits, and colours with sums of uniforms
+    const std::string medium = "#version 450\nprecision mediump float;\nlayout(location = 0) in highp vec4 a;\nlayout(location = 1) in highp vec4 b;\nlayout(location = 2) in highp vec2 uv;\nlayout(location = 0) out vec4 o;\n"
+        "layout(binding = 0) uniform sampler2D tex;\nlayout(binding = 3) uniform sampler2D tex3;\nlayout(push_constant) uniform P { vec4 u; vec4 w; vec4 v; float s; };\n";
+    auto half = [&](const std::string& name, const std::string& code) { add(vsc::Stage::Fragment, medium, name, code, 1e-2f); };
+    half("texel, sum of uniforms", "vec4 c = texture(tex, uv); o = vec4(c.rgb * u.rgb + w.rgb + v.rgb, c.a * u.a);");
+    half("texel, sum and alpha of a uniform", "vec4 c = texture(tex, uv); vec4 r; r.rgb = c.rgb * u.rgb; r.a = c.a * u.a; r.rgb = clamp(r.rgb + 0.25 * w.rgb, 0.0, 1.0); r.a = v.a * r.a; r.rgb *= v.rgb; r.a *= w.a; o = r;");
+    half("mix with a uniform", "vec4 c = texture(tex, uv); vec4 d = texture(tex3, uv); o = vec4(mix(u.rgb, w.rgb, c.rgb), mix(u.a, w.a, d.a));");
+    half("mix and fog", "vec4 c = texture(tex, uv); vec3 r = mix(u.rgb, w.rgb, c.r) + v.rgb; highp float f = clamp(a.x * 0.5 + 0.5, 0.0, 1.0); o = vec4(mix(r, u.bgr, f), c.a * s);");
+    half("coordinates from a texel", "vec4 c = texture(tex3, uv); highp vec2 at = uv + (c.rg - 0.5) * 0.125; o = texture(tex3, at) * u + vec4(c.b * a.xyz, 0.0);");
+    half("numbers with 32 bits in a colour", "vec4 c = texture(tex, uv); highp vec3 l = a.xyz * b.x + u.xyz; o = vec4(c.rgb * l + w.rgb, c.a * (a.w * s + b.w));");
+    half("colour into numbers with 32 bits", "vec4 c = texture(tex, uv) * u + w; highp vec4 r = a * c + b; o = r * r + a;");
+    half("uniform chosen by a number", "vec4 c = texture(tex, uv); vec4 k = a.x < s ? u : w; o = vec4(c.rgb * k.rgb + v.rgb, k.a);");
+    }
     group = "GLSL ES 1.00";
     {
     // The translated shader is what runs. Varyings get their places by name.

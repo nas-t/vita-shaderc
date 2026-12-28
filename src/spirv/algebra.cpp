@@ -158,6 +158,12 @@ private:
             }
         }
         const uint32_t k = i.op == spv::OpExtInst && i.ops[0] == m.glsl ? i.ops[1] : 0;
+        if (k == GLSLstd450FMix && !precise(i.id) && is_steady(i.ops[2]) && !is_steady(i.id)) {
+            // a + t * (b - a), where a can join others that are the same for all pixels
+            const Id d = emit(spv::OpFSub, i.type, {i.ops[3], i.ops[2]});
+            emit(spv::OpFAdd, i.type, {i.ops[2], emit(spv::OpFMul, i.type, {d, i.ops[4]})}, i.id);
+            return;
+        }
         if ((k != GLSLstd450Normalize && k != GLSLstd450Length && k != GLSLstd450Distance) || precise(i.id) || m.type_of(i.ops[2]).kind != Type::Vector) { out.push_back(i); return; }
         Id v = i.ops[2];
         const Id vector = m.value_type[v], number = m.type(vector).element;
@@ -362,7 +368,7 @@ private:
         const int adds = collect(i, false, terms, fused);
         bool changed = false;
         while (factors && factor_out(terms)) changed = true;
-        const int products = int(std::count_if(terms.begin(), terms.end(), [](const Term& t) { return t.product; })), others = int(terms.size()) - products;
+        const int products = int(std::count_if(terms.begin(), terms.end(), [](const Term& t) { return t.product; })), fixed = int(std::count_if(terms.begin(), terms.end(), [&](const Term& t) { return is_steady(t.id); })), others = int(terms.size()) - products - std::max(fixed - 1, 0);
         if (!changed && (others ? others - 1 : 0) + products >= adds + products - fused) { out.push_back(i); return; }
         if (changed && terms.size() == 1) {
             // The last step gets the name of the whole.
@@ -370,7 +376,7 @@ private:
             else { Instruction last = out.back(); last.id = i.id; out.back() = last; defined[i.id] = last; }
             return;
         }
-        std::stable_sort(terms.begin(), terms.end(), [](const Term& a, const Term& b) { return std::tuple(a.product, a.minus) < std::tuple(b.product, b.minus); });
+        std::stable_sort(terms.begin(), terms.end(), [&](const Term& a, const Term& b) { return std::tuple(a.product, !is_steady(a.id), a.minus) < std::tuple(b.product, !is_steady(b.id), b.minus); });
         if (terms[0].minus) {
             // Something positive must be in front.
             const auto p = std::find_if(terms.begin(), terms.end(), [](const Term& t) { return !t.minus; });
@@ -581,6 +587,17 @@ struct AlphaJoiner {
 
     struct Origin { Id id = 0; int lane = 0; bool uniform = false; };
     const Instruction* definition(Id id) const { const auto d = at.find(id); return d == at.end() ? nullptr : &code[d->second]; }
+    // The same for all pixels: uniforms and what is calculated from them
+    bool steady(Id id) const {
+        if (m.is_constant(id)) return true;
+        const Instruction* d = definition(id);
+        if (!d) return false;
+        if (d->op == spv::OpLoad) return m.type_of(d->ops[0]).storage == spv::StorageClassPushConstant;
+        if (d->op != spv::OpVectorShuffle && d->op != spv::OpCompositeConstruct && d->op != spv::OpCompositeExtract && !(d->op >= spv::OpSNegate && d->op <= spv::OpDot)) return false;
+        bool r = true;
+        for_each_id(*d, [&](Id x, size_t) { r = r && steady(x); });
+        return r;
+    }
     Origin origin(Id id, int l) const {
         for (int depth = 0; depth < 40; ++depth) {
             if (m.is_constant(id)) return {id, l, true};
@@ -599,7 +616,7 @@ struct AlphaJoiner {
                 id = d->ops[part];
             } else if (d->op == spv::OpCompositeInsert && d->ops.size() == 3) {
                 if (int(d->ops[2]) == l) { id = d->ops[0]; l = 0; } else id = d->ops[1];
-            } else return {id, l, d->op == spv::OpLoad && m.type_of(d->ops[0]).storage == spv::StorageClassPushConstant};
+            } else return {id, l, steady(id)};
         }
         return {};
     }
@@ -636,6 +653,83 @@ struct AlphaJoiner {
         index();
     }
     void index() { at.clear(); for (size_t k = 0; k < code.size(); ++k) if (code[k].id) at[code[k].id] = k; }
+    bool uniform(Id x) const {
+        const int n = m.words(m.value_type.at(x));
+        for (int l = 0; l < n; ++l) if (!origin(x, l).uniform) return false;
+        return true;
+    }
+    // Four uniform numbers, straight from where they come from: the vectors on the way
+    // may have other parts, which depend on the instruction that is being made.
+    Id gather(std::vector<Instruction>& more, Id x, Id last) {
+        const Id number = m.type(four).element;
+        Instruction all;
+        all.op = spv::OpCompositeConstruct;
+        all.type = four;
+        for (int l = 0; l < 4; ++l) {
+            const Origin o = l < 3 ? origin(x, m.words(m.value_type.at(x)) == 1 ? 0 : l) : origin(last, 0);
+            if (m.words(m.value_type.at(o.id)) == 1) { all.ops.push_back(o.id); continue; }
+            Instruction part;
+            part.op = spv::OpCompositeExtract;
+            part.type = number;
+            part.id = m.bound++;
+            part.ops = {o.id, uint32_t(o.lane)};
+            m.value_type[part.id] = number;
+            all.ops.push_back(part.id);
+            more.push_back(part);
+        }
+        all.id = m.bound++;
+        m.value_type[all.id] = four;
+        m.decorations[all.id][spv::DecorationRelaxedPrecision];
+        more.push_back(all);
+        return all.id;
+    }
+    // colour = product.rgb + uniform, alpha = product.a: alpha takes the same step with + 0.
+    bool pad() {
+        for (size_t v = 0; v < code.size(); ++v) {
+            const Instruction x = code[v];
+            if (x.op != spv::OpFAdd || !m.has(x.id, spv::DecorationRelaxedPrecision) || m.words(x.type) != 3 || m.has(x.id, spv::DecorationNoContraction)) continue;
+            for (int s = 0; s < 2; ++s) {
+                const Id fixed = x.ops[size_t(s)], other = x.ops[size_t(1 - s)];
+                const Instruction* shuffle = definition(other);
+                if (!shuffle || shuffle->op != spv::OpVectorShuffle || m.words(m.value_type.at(shuffle->ops[0])) != 4 || shuffle->ops[2] != 0 || shuffle->ops[3] != 1 || shuffle->ops[4] != 2) continue;
+                const Id whole = shuffle->ops[0];
+                const Instruction* product = definition(whole);
+                if (!uniform(fixed) || !product || product->op != spv::OpFMul) continue;
+                // All other uses of the product take its last lane.
+                std::vector<Id> alphas;
+                bool ok = true;
+                for (const Instruction& i : code) for_each_id(i, [&](Id id, size_t) {
+                    if (id == whole && i.id != other) { if (i.op == spv::OpCompositeExtract && i.ops[1] == 3) alphas.push_back(i.id); else ok = false; }
+                    if (id == other && i.id != x.id) ok = false;
+                });
+                if (!ok || alphas.empty()) continue;
+                const Id number = m.type(four).element;
+                Id zero = 0;
+                for (const auto& c : m.constants) if (c.second.op == spv::OpConstant && c.second.type == number && c.second.ops[0] == 0) zero = c.first;
+                if (!zero) {
+                    Instruction c;
+                    c.op = spv::OpConstant; c.type = number; c.id = zero = m.bound++; c.ops = {0};
+                    m.value_type[zero] = number;
+                    m.constants[zero] = c;
+                }
+                std::vector<Instruction> more;
+                const Id wide = gather(more, fixed, zero);
+                Instruction sum, part;
+                sum.op = spv::OpFAdd; sum.type = four; sum.id = m.bound++; sum.ops = {wide, whole};
+                part.op = spv::OpVectorShuffle; part.type = x.type; part.id = x.id; part.ops = {sum.id, sum.id, 0, 1, 2};
+                m.value_type[sum.id] = four;
+                m.decorations[sum.id][spv::DecorationRelaxedPrecision];
+                more.push_back(sum);
+                for (Instruction& i : code) if (std::count(alphas.begin(), alphas.end(), i.id)) i.ops[0] = sum.id;
+                code[v] = part;
+                code.insert(code.begin() + long(v), more.begin(), more.end());
+                index();
+                sort();
+                return true;
+            }
+        }
+        return false;
+    }
     bool step() {
         for (size_t v = 0; v < code.size(); ++v) {
             const Instruction x = code[v];
@@ -656,7 +750,12 @@ struct AlphaJoiner {
                     for (size_t k = from; k < n; ++k) ok = ok && together(x.ops[k], other[k]);
                 }
                 std::set<Id> seen, back;
-                if (!ok || depends(y.id, x, seen) || depends(x.id, y, back)) continue;
+                Instruction only_x = x, only_y = y; // without uniforms, which are put together again
+                for (size_t k = n; ok && k-- > from;) if (uniform(x.ops[k]) && uniform(other[k])) {
+                    only_x.ops.erase(only_x.ops.begin() + long(k));
+                    only_y.ops.erase(std::find(only_y.ops.begin() + long(from), only_y.ops.end(), other[k]));
+                }
+                if (!ok || depends(y.id, only_x, seen) || depends(x.id, only_y, back)) continue;
                 std::vector<Instruction> more;
                 auto add = [&](spv::Op op, Id type, std::vector<uint32_t> ops, Id id) {
                     Instruction i;
@@ -670,7 +769,7 @@ struct AlphaJoiner {
                 };
                 std::vector<uint32_t> ops(x.ops.begin(), x.ops.begin() + long(from));
                 for (size_t k = from; k < n; ++k)
-                    ops.push_back(m.words(m.value_type.at(x.ops[k])) == 1 ? add(spv::OpCompositeConstruct, four, {x.ops[k], x.ops[k], x.ops[k], other[k]}, 0) : add(spv::OpCompositeConstruct, four, {x.ops[k], other[k]}, 0));
+                    ops.push_back(uniform(x.ops[k]) && uniform(other[k]) ? gather(more, x.ops[k], other[k]) : m.words(m.value_type.at(x.ops[k])) == 1 ? add(spv::OpCompositeConstruct, four, {x.ops[k], x.ops[k], x.ops[k], other[k]}, 0) : add(spv::OpCompositeConstruct, four, {x.ops[k], other[k]}, 0));
                 const Id both = add(same, four, ops, 0);
                 add(spv::OpVectorShuffle, x.type, {both, both, 0, 1, 2}, x.id);
                 add(spv::OpCompositeExtract, y.type, {both, 3}, y.id);
@@ -699,6 +798,7 @@ bool join_alpha(Module& m) {
             AlphaJoiner j{m, b.code, four, {}};
             j.index();
             while (j.step()) changed = true;
+            while (j.pad()) changed = true;
         }
     return changed;
 }

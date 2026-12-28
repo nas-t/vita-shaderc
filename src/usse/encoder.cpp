@@ -75,7 +75,7 @@ uint64_t encode_wide(const Instruction& i, uint64_t common) {
     const Operand &a = i.s[0], &b = i.s[1], &c = i.s[2];
     const bool mad = i.op == Opcode::Mad;
     if (i.predicate || i.secondary || i.op > Opcode::Max || i.op == Opcode::Dsx || i.op == Opcode::Dsy) throw Error("internal error: wide instruction");
-    if (i.half ? !i.mask || i.mask > 15 || i.wide != 1 || i.op == Opcode::Frc || i.d.bank == Bank::Internal : i.d.bank != Bank::Internal && (mad || i.mask > 3)) throw Error("internal error: result of a wide instruction");
+    if (i.half ? !i.mask || i.mask > 15 || i.wide != 1 || i.op == Opcode::Frc : i.d.bank != Bank::Internal && (i.wide == 2 || i.mask > 3)) throw Error("internal error: result of a wide instruction");
     uint64_t code[3] = {};
     const int lanes = i.mask >= 8 ? 4 : i.mask >= 4 ? 3 : i.mask >= 2 ? 2 : 1;
     for (int s = 0; s < (mad ? 3 : 2); ++s) {
@@ -241,8 +241,8 @@ uint64_t encode(const Instruction& i, int offset) {
             | field(i.sel[1], 16) | field(i.sel[2], 14) | field(pair6(a.r), 8) | field(uint64_t(i.sel[0] >> 1), 7) | field(pair6(b.r), 1) | uint64_t(i.sel[0] & 1) | s1(a.r) | s2(b.r);
         break;
     case Opcode::Dot:
-        w = top(3) | skip | vector_pred | field(i.dims == 4, 52) | field(3, 47) | field(uint64_t(i.d.bank != Bank::Internal && i.d.n & 1 ? 2 : 1), 39) | field(a.neg, 38) | field(a.abs, 37) | dest_bank(i.d)
-            | field(pair6(i.d), 22) | field(4, 18) | field(uint64_t(b.r.n), 28) | field(uint64_t(i.sel[0] | i.sel[1] << 3 | i.sel[2] << 6 | (i.dims == 4 ? i.sel[3] : 3) << 9), 6)
+        w = top(3) | skip | vector_pred | field(i.dims == 4, 52) | field(3, 47) | field(i.d.bank == Bank::Internal ? i.mask : i.d.n & 1 ? 2 : 1, 39) | field(a.neg, 38) | field(a.abs, 37) | dest_bank(i.d)
+            | field(pair6(i.d), 22) | field(i.one ? 15 : 4, 18) | field(uint64_t(b.r.n), 28) | field(uint64_t(i.sel[0] | i.sel[1] << 3 | i.sel[2] << 6 | (i.dims == 4 ? i.sel[3] : 3) << 9), 6)
             | pair6(a.r) | s1(a.r);
         break;
     case Opcode::Sample: {

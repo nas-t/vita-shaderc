@@ -172,6 +172,8 @@ std::vector<Half> forms(const Instruction& i) {
             const Reg& a = i.s[0].r;
             if (!add_lane(h.arg[0], l, a.bank == Bank::Internal ? a : Reg{a.bank, a.n & ~1}, i.sel[l]) || !add_lane(h.arg[1], l, i.s[1].r, l)) return r;
         }
+        if (i.one) h.arg[1].pick[3] = 5;
+        if (i.d.bank == Bank::Internal) h.mask = i.mask;
         bool square = h.arg[0].r == h.arg[1].r && !h.arg[0].neg && !h.arg[0].abs;
         for (int l = 0; l < i.dims; ++l) square = square && h.arg[0].pick[l] == h.arg[1].pick[l];
         if (square) { Half s = h; s.code = 2; s.count = 1; r.push_back(s); }

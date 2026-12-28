@@ -578,11 +578,17 @@ Vec Emitter::select(const std::vector<Condition>& in, const Vec& xs0, const Vec&
         // Lists have no opposite.
         if (c[k].kind == Condition::All && c[k].inverted) { c[k].inverted = false; std::swap(xs[k], ys[k]); }
     }
+    // a < b is not (b - a <= 0), and the instruction treats both zeros alike there.
+    if (std::all_of(c.begin(), c.end(), [&](const Condition& k) { return k.kind == Condition::Float && k.two && k.test == c[0].test; }))
+        for (Condition& k : c) {
+            if (k.test == Test::Lt) { std::swap(k.a, k.b); k.test = Test::Le; k.inverted = !k.inverted; }
+            if (k.b.constant && (k.b.bits & 0x7fffffffu) == 0) { k.b = {}; k.two = false; }
+        }
     const Regs d = target(to, n);
     bool same = true, floats = true;
     for (const Condition& k : c) {
         same = same && k == c[0];
-        floats = floats && k.kind == Condition::Float && k.test == c[0].test && !k.a.constant;
+        floats = floats && k.kind == Condition::Float && k.test == c[0].test && (k.two || !k.a.constant);
     }
     if (!floats) {
         // With a predicate, one group of lanes with the same condition at a time
@@ -599,7 +605,19 @@ Vec Emitter::select(const std::vector<Condition>& in, const Vec& xs0, const Vec&
         }
         return registers(d);
     }
-    for (Condition& k : c) if (k.two) { k.a = sub({k.a}, {k.b})[0]; k.two = false; }
+    if (std::any_of(c.begin(), c.end(), [](const Condition& k) { return k.two; })) {
+        const Regs place = like(d);
+        for (size_t k = 0; k < n;) {
+            size_t end = k;
+            Vec a, b;
+            Regs to;
+            for (; end < n && c[end].two; ++end) { a.push_back(c[end].a); b.push_back(c[end].b); to.push_back(place[end]); c[end].two = false; }
+            if (to.empty()) { ++k; continue; }
+            sub(a, b, &to);
+            for (size_t l = k; l < end; ++l) c[l].a = Src::reg(place[l]);
+            k = end;
+        }
+    }
     // The tested value must lie in the same half of a pair as the result.
     Vec x = xs, y = ys;
     for (size_t k = 0; k < n; ++k) if (c[k].inverted) std::swap(x[k], y[k]);

@@ -50,7 +50,8 @@ Effects effects(const Instruction& i) {
                 else read({o.r.bank, (o.r.n & ~1) + o.pick[k] / 2});
             }
         }
-        for (int w = 0; w < 2; ++w) {
+        if (i.d.bank == Bank::Internal) { for (int k = 0; k < 4; ++k) if (i.mask >> k & 1) e.writes.push_back(unit(i.d, k)); }
+        else for (int w = 0; w < 2; ++w) {
             const int lanes = i.mask >> (2 * w) & 3;
             const Reg r{i.d.bank, (i.d.n & ~1) + w};
             if (lanes) write(r);
@@ -125,9 +126,10 @@ Effects effects(const Instruction& i) {
         for (int k = 0; k < i.dims; ++k) {
             if (i.s[0].r.bank == Bank::Internal) e.reads.push_back(unit(i.s[0].r, i.sel[k]));
             else read({i.s[0].r.bank, (i.s[0].r.n & ~1) + i.sel[k]});
-            e.reads.push_back(unit(i.s[1].r, k));
+            if (k < 3 || !i.one) e.reads.push_back(unit(i.s[1].r, k));
         }
-        write(i.d);
+        if (i.d.bank == Bank::Internal) { for (int k = 0; k < 4; ++k) if (i.mask >> k & 1) e.writes.push_back(unit(i.d, k)); }
+        else write(i.d);
         break;
     case Opcode::Sample:
         for (int k = 0; k < i.dims; ++k) read({i.s[0].r.bank, i.s[0].r.n + k});

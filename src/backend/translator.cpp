@@ -725,6 +725,8 @@ void Generator::finish() {
     auto complete = [&](std::vector<usse::Instruction>& c) {
         if (&c != &constant_body && fragment) usse::guide_helpers(c);
         if (options.optimize) { usse::fold_unpacks(c); usse::join_tests(c); }
+        if (&c != &constant_body && options.optimize && options.wide) usse::shorten_transforms(c);
+        if (&c != &constant_body && options.optimize && options.half && options.wide) usse::through_internal(c);
         if (options.schedule) usse::schedule(c);
         if (&c != &constant_body && options.optimize && options.wide) usse::pair_up(c);
         usse::finish(c);
@@ -738,6 +740,14 @@ void Generator::finish() {
         if (fragment) usse::guide_helpers(raw);
         usse::fold_unpacks(raw);
         usse::join_tests(raw);
+        std::vector<usse::Instruction> plain = raw;
+        if (options.half) usse::through_internal(plain);
+        usse::arrange(plain, effort);
+        usse::finish(plain);
+        if (plain.size() < body.size()) body = plain;
+        // What shortens the chains may stand in the way of joining instructions.
+        usse::shorten_transforms(raw);
+        if (options.half) usse::through_internal(raw);
         usse::arrange(raw, effort);
         usse::finish(raw);
         if (raw.size() < body.size()) body = raw;

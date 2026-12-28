@@ -44,6 +44,11 @@ There is no intermediate representation of our own. `backend/value_mapping` is a
    internal registers. A straight piece only changes if it becomes shorter; `--no-wide` leaves the step out.
    These steps may calculate -(b - a) for a - b, 0 * x + c for a constant c and exp2(x + n) for 2^n * exp2(x). The sign
    of a zero, infinite numbers and the last bit can differ from the order in the source.
+   `usse/through_internal` hands values between 32-bit and 16-bit arithmetic over in internal registers, which both kinds
+   read and write, so that no conversion is needed. A number that went through 16 bits before keeps 32 bits then.
+   `usse/transforms` shortens chains of dot products: a point (x, y, z, 1) takes its 1 from the instruction, the words of
+   the next point are calculated in the internal register itself, the same point is loaded once, and a result that is an
+   output and an operand lies in the output only.
    `join_tests` calculates max(x, 0) and its test in one instruction.
    `usse::output_steps` lets the last step write the colour with 16 bits itself, `usse::discard_early` moves work that only
    the colour needs behind the `kill`, and `usse::share_places` gives the temporaries new places, so that fewer are used.

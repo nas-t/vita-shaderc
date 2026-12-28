@@ -202,6 +202,95 @@ TEST(usse, "dot products and conditions") {
     }
 }
 
+TEST(usse, "dot products into one lane, and with 1 as the fourth word") {
+    Machine m;
+    for (int round = 0; round < 60; ++round) {
+        m.reals();
+        for (int lane = 0; lane < 4; ++lane) for (int one = 0; one < 2; ++one) {
+            const int n = round % 3;
+            Instruction load = make(Opcode::LoadInternal, {Bank::Internal, n}, {{pa(4)}, {pa(6)}}, 15), dot = make(Opcode::Dot, {Bank::Internal, n}, {{pa(8)}, {{Bank::Internal, n}}}, 1 << lane);
+            for (int k = 0; k < 4; ++k) load.sel[k] = dot.sel[k] = uint8_t(k);
+            dot.dims = 4;
+            dot.one = one;
+            float want = 0;
+            for (int k = 0; k < 4; ++k) want += (one && k == 3 ? 1.0f : as_float(m.in[4 + k])) * as_float(m.in[8 + k]);
+            std::vector<Instruction> c{load, dot};
+            for (int k = 0; k < 4; k += 2) {
+                c.push_back(make(Opcode::Mul, out(k), {{{Bank::Internal, n}}, {{Bank::Constant, 2}}}, 3));
+                c.back().wide = 1;
+                for (int l = 0; l < 2; ++l) { c.back().s[0].pick[l] = uint8_t(k + l); c.back().s[1].pick[l] = 1; }
+            }
+            const std::vector<uint32_t> r = m.run(c);
+            for (int k = 0; k < 4; ++k) near("dot into a lane", as_float(r[size_t(k)]), k == lane ? want : as_float(m.in[4 + k])); // the other lanes stay
+        }
+    }
+}
+
+TEST(usse, "shorter chains of dot products have the same results") {
+    Machine m;
+    size_t before = 0, behind = 0, ones = 0, direct = 0;
+    for (int round = 0; round < 1500; ++round) {
+        std::vector<Instruction> c;
+        for (int k = 0; k < 12; k += 2) c.push_back(make(Opcode::MovPair, temp(k), {{pa(k), Lanes::XY}}, 3));
+        auto any = [&] { return temp(int(m.random() % 12)); };
+        auto even = [&] { return temp(2 * int(m.random() % 6)); };
+        int target = 0;
+        for (int k = 0; k < 5; ++k) {
+            // A point is loaded, mostly with 1, and some products of it are made.
+            const int n = int(m.random() % 3), first = 2 * int(m.random() % 6);
+            Instruction load = make(Opcode::LoadInternal, {Bank::Internal, n}, {{temp(first)}, {m.random() % 4 ? Reg{Bank::Constant, 2} : even()}}, 15);
+            const uint8_t sel[] = {uint8_t(m.random() % 2), uint8_t(m.random() % 2), uint8_t(m.random() % 4), 3};
+            for (int l = 0; l < 4; ++l) load.sel[l] = sel[l];
+            if (m.random() % 3 == 0) load.mask = 7;
+            c.push_back(load);
+            if (load.mask == 15 && m.random() % 2) {
+                // Its first three words go to the next point only.
+                const int next = int(m.random() % 3);
+                for (int p = 0; p < 3; ++p) {
+                    Instruction dot = make(Opcode::Dot, temp(12 + p), {{temp(4 * int(m.random() % 3))}, {{Bank::Internal, n}}});
+                    for (int l = 0; l < 4; ++l) dot.sel[l] = uint8_t(l);
+                    dot.dims = 4;
+                    if (p == 2 && m.random() % 3 == 0) { dot = make(Opcode::Mul, temp(14), {{even(), Lanes::XX}, {even(), Lanes::YY}}, 1); }
+                    c.push_back(dot);
+                }
+                load = make(Opcode::LoadInternal, {Bank::Internal, next}, {{temp(12)}, {temp(14)}}, 7);
+                for (int l = 0; l < 4; ++l) load.sel[l] = uint8_t(l);
+                c.push_back(load);
+                Instruction dot = make(Opcode::Dot, any(), {{temp(4 * int(m.random() % 3))}, {{Bank::Internal, next}}});
+                for (int l = 0; l < 4; ++l) dot.sel[l] = uint8_t(l);
+                dot.dims = 3;
+                c.push_back(dot);
+                continue;
+            }
+            const int products = 1 + int(m.random() % 4);
+            for (int p = 0; p < products; ++p) {
+                Instruction dot = make(Opcode::Dot, any(), {{temp(4 * int(m.random() % 3))}, {{Bank::Internal, n}}});
+                for (int l = 0; l < 4; ++l) dot.sel[l] = uint8_t(m.random() % 4);
+                dot.dims = load.mask == 7 ? 3 : 3 + int(m.random() % 2);
+                c.push_back(dot);
+                const unsigned kind = m.random() % 4;
+                if (kind == 0 && target < 4) c.push_back(make(Opcode::Or, out(target++), {{dot.d}, {{Bank::Immediate, 0}}}));
+                if (kind == 1) c.push_back(make(Opcode::Mad, even(), {{even(), Lanes::XY}, {{dot.d.bank, dot.d.n & ~1}, dot.d.n & 1 ? Lanes::YY : Lanes::XX}, {even(), Lanes::XY}}, 3));
+                if (kind == 2) c.push_back(make(Opcode::Mul, even(), {{even(), Lanes::YY}, {even(), Lanes::XX}}, 1 + int(m.random() % 2)));
+            }
+        }
+        while (target < 4) c.push_back(make(Opcode::Or, out(target++), {{any()}, {{Bank::Immediate, 0}}}));
+        m.reals();
+        std::vector<Instruction> s = c;
+        shorten_transforms(s);
+        CHECK(s.size() <= c.size());
+        before += c.size();
+        behind += s.size();
+        for (const Instruction& i : s) { ones += i.one; direct += i.op == Opcode::Dot && i.d.bank == Bank::Internal; }
+        const std::vector<uint32_t> want = m.run(c), is = m.run(s);
+        for (size_t k = 0; k < 4; ++k) CHECK(is[k] == want[k] || as_float(is[k]) == as_float(want[k]) || (std::isnan(as_float(is[k])) && std::isnan(as_float(want[k]))));
+        std::vector<Instruction> done = s;
+        finish(done);
+        CHECK_EQUAL(validate(done), std::string());
+    }
+    if (behind >= before || ones < 500 || direct < 20) test::fail("usse", 0, std::to_string(before) + " to " + std::to_string(behind) + ", " + std::to_string(ones) + " with 1, " + std::to_string(direct) + " direct");
+}
+
 TEST(usse, "every instruction under a condition") {
     Machine m;
     const Operand a{pa(4)}, b{pa(6)}, c{pa(8)};

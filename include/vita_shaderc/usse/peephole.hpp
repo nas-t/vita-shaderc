@@ -56,6 +56,13 @@ void join_tests(std::vector<Instruction>&);
 // or -1; early_half tells that this one must come with 16 bits.
 bool output_steps(std::vector<Instruction>&, int early, bool& early_half);
 
+// Values between arithmetic with 16 and 32 bits go through internal registers, which
+// saves the conversion (through_internal.cpp).
+void through_internal(std::vector<Instruction>&);
+
+// Dot products that feed others or an output (transforms.cpp)
+void shorten_transforms(std::vector<Instruction>&);
+
 // Joins the unpacking of 16-bit numbers with the load of an internal register.
 void fold_unpacks(std::vector<Instruction>&);
 

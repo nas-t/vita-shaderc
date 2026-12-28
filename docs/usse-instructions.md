@@ -27,6 +27,12 @@ All others have 32 bits. Most float instructions work on pairs that start at an 
 ## Measured facts
 
 - **Cmov:** `< 0` looks at the sign bit only, so -0 counts as negative.
+  So `a < b ? x : y` is calculated as `b - a <= 0 ? y : x`, which treats both zeros alike. If one of them is
+  NaN, the result is x.
+- **Dot:** the number of the lanes of the internal operand can be 15 with four lanes: x, y, z and the number 1. An internal
+  result goes to the lanes of the mask, the others stay.
+- **Internal registers** hold 32 bits in each lane, also for instructions with 16-bit numbers. They write and read them
+  without a conversion.
 - **Test:** two tests, on zero and on the sign. Bit 39 set: both must pass. Clear: one is enough. `<= 0` and `>= 0`
   need it clear, all others set. The value that is tested can be a - b, but also the larger one of a and b (10 in the
   field at bit 14), and bit 20 writes it to a register, too: to the word of the pair that the first operand has there. The other word of this pair is lost.

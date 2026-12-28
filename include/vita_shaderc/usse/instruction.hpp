@@ -21,7 +21,7 @@ enum class Opcode : uint8_t {
     Pack,       // float to one part of a word, the others stay; mask = 3: a and b to both halves
     // four lanes
     LoadInternal, // up to four words from two pairs to an internal register
-    Dot,          // a: four words, b: internal register
+    Dot,          // a: four words, b: internal register; mask: lane of an internal result
     PackHalf,     // two pairs to four half precision numbers in two words
     Dual,         // the two instructions in `both` at the same time
     // memory
@@ -63,6 +63,7 @@ struct Instruction {
     bool reversed = false; // Test with two operands: tests b - a in place of a - b
     bool half = false;     // Sample, MovPair, wide Mad, Mul and Add: four 16-bit numbers in two words
     bool keep = false;     // wide with 16-bit numbers: the lanes that are not written hold something
+    bool one = false;      // Dot with four lanes: the fourth word of b is 1, whatever the register holds
     bool gather = false;   // Sample: the four texels a filter would mix, one behind the other
     bool is_signed = false, inverted = false;
     bool helpers = true;   // also for pixels that only help with derivatives
