@@ -777,7 +777,7 @@ void Generator::finish() {
     Code half = body, best;
     bool texel_half = false;
     auto finished = [&](const Code& c, bool texel) {
-        if (!best.empty() && std::pair(usse::work(c), c.size()) >= std::pair(usse::work(best), best.size())) return;
+        if (!best.empty() && std::pair(usse::expense(c), c.size()) >= std::pair(usse::expense(best), best.size())) return;
         best = c;
         texel_half = texel;
     };
@@ -804,7 +804,7 @@ void Generator::finish() {
         Code c = raw;
         complete(c);
         finished(c, texel);
-        versions.push_back({usse::work(c), raw, texel});
+        versions.push_back({usse::expense(c), raw, texel});
     };
     auto version = [&](const Code& raw) {
         consider(raw, false);
@@ -829,6 +829,8 @@ void Generator::finish() {
         if (textures) orders.push_back(early);
         Code late = body;
         if (usse::late_textures(late)) orders.push_back(late);
+        Code ways = body;
+        if (fragment && options.half && out.phases == 1 && usse::split_end(ways, e.new_label())) { version(ways); orders.push_back(ways); }
         for (const Code& from : orders) {
             Code wide = from;
             usse::widen(wide);
@@ -840,8 +842,8 @@ void Generator::finish() {
         }
     }
     if (effort) {
-        const size_t shortest = usse::work(best);
-        for (const auto& [length, raw, texel] : versions) if (length < shortest + 4) search(raw, texel);
+        const size_t shortest = usse::expense(best);
+        for (const auto& [length, raw, texel] : versions) if (length < shortest + 16) search(raw, texel);
     }
     body = best;
     if (options.optimize && options.half && fragment && out.phases == 1) {
@@ -861,6 +863,7 @@ void Generator::finish() {
     if (options.optimize) {
         primary = usse::share_places(body, primary);
         usse::close_gaps(body);
+        usse::drop_needless(body);
     }
     for (std::vector<usse::Instruction>* c : {&constant_body, &body}) {
         const std::string problem = usse::validate(*c);
@@ -887,6 +890,7 @@ void Generator::finish() {
         for (const Reg& r : {i.d, i.s[0].r, i.s[1].r, i.s[2].r}) if (r.valid() && r.bank == Bank::Temp && r.n >= out.temporaries) throw Error("internal error: temporary " + std::to_string(r.n) + " of " + std::to_string(out.temporaries));
     out.secondary = usse::encode(constant_body);
     out.primary = usse::encode(body);
+    out.expense = usse::expense(body);
     out.primary_attributes = std::max(primary, fragment ? 2 : 0);
     for (const usse::Instruction& i : body) if (i.larger.bank == Bank::Primary && i.larger.valid()) out.primary_attributes = std::max(out.primary_attributes, (i.larger.n | 1) + 1); // a whole pair
     out.data_base = e.data.base;

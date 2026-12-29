@@ -24,6 +24,7 @@ struct Metadata {
     std::vector<uint64_t> primary, secondary;
     int primary_attributes = 0, secondary_attributes = 0, temporaries = 0;
     int phases = 1;
+    size_t expense = 0;                              // of the steps, see usse::expense()
 
     int register_words = 0;                          // of the default buffer, from its start
     std::vector<int> buffers;                        // used from memory, the position is the word in the data

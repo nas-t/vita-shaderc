@@ -10,6 +10,7 @@
 #include <functional>
 #include <set>
 
+#include "vita_shaderc/compiler.hpp"
 #include "vita_shaderc/usse/encoder.hpp"
 #include "vita_shaderc/usse/peephole.hpp"
 
@@ -610,6 +611,34 @@ void half_dots(std::vector<Instruction>& c) {
         x.look();
         k = 0;
     }
+}
+
+bool number_inside(std::vector<Instruction>& c, size_t at, int s) {
+    const Operand o = c[at].s[s];
+    if (!c[at].wide || (o.r.bank != Bank::Temp && o.r.bank != Bank::Primary)) return false;
+    int word = -1, lanes = 0;
+    for (int l = 0; l < 4; ++l) if (c[at].mask >> l & 1) { if (word >= 0 && word != o.pick[l]) return false; word = o.pick[l]; lanes = l + 1; }
+    if (word < 0 || word > 3) return false;
+    const Code x(c);
+    const int u = unit({o.r.bank, (o.r.n & ~1) + word}), m = x.writer(at, u);
+    if (m < 0 || (x.behind[at].test(size_t(u)) && !touches(x.e[at].writes, u)) || x.e[size_t(m)].writes.size() != 1) return false;
+    for (size_t k = size_t(m) + 1; k < at; ++k) if (touches(x.e[k].reads, u)) return false;
+    for (int n = 2; n >= 0; --n) for (int l = 0; l < 4; ++l) {
+        const int to = unit({Bank::Internal, n}, l);
+        bool ok = true;
+        for (size_t k = size_t(m); k <= at && ok; ++k) ok = !touches(x.e[k].reads, to) && !touches(x.e[k].writes, to) && !x.behind[k].test(size_t(to));
+        Instruction number = c[size_t(m)];
+        int pick[4] = {-1, -1, -1, -1};
+        for (int q = 0; q < lanes; ++q) if (c[at].mask >> q & 1) pick[q] = l;
+        if (!ok || !to_lane(number, l) || !complete_picks(c[at].op, s, pick, lanes)) continue;
+        number.d = {Bank::Internal, n};
+        try { (void)encode(number, 0); } catch (const Error&) { continue; }
+        c[size_t(m)] = number;
+        c[at].s[s].r = {Bank::Internal, n};
+        for (int q = 0; q < 4; ++q) c[at].s[s].pick[q] = uint8_t(pick[q]);
+        return true;
+    }
+    return false;
 }
 
 void square_inside(std::vector<Instruction>& c) {

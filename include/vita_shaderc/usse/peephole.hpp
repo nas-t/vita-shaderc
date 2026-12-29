@@ -16,6 +16,8 @@ std::vector<Live> liveness(const std::vector<Instruction>&, const std::vector<Ef
 // Removes instructions without a use, and copies: an instruction writes
 // straight to the place its result is moved to.
 void simplify(std::vector<Instruction>&);
+// Copies of a register to itself, which are left when the registers have their places, and branches around a branch
+void drop_needless(std::vector<Instruction>&);
 // Runs short branches without a jump, every instruction under the condition.
 // Besides the time, this keeps the pixels of a quad together: an implicit
 // texture read behind a branch that they left at different times can hang the GPU.
@@ -56,12 +58,20 @@ void join_tests(std::vector<Instruction>&);
 
 // Lets the last step write the colour with 16 bits itself. A texel that only this step
 // needs is read with 16 bits, too. early: register of the texel that is there at the start,
-// or -1; early_half tells that this one must come with 16 bits.
+// or -1; early_half tells that this one must come with 16 bits. May change the code even if it returns false.
 bool output_steps(std::vector<Instruction>&, int early, bool& early_half);
+// Writes the colour at the end of each way through the program, if that is short. The ways
+// then meet at `label`, which must be new, and each can calculate its colour with 16 bits.
+bool split_end(std::vector<Instruction>&, int label);
 
 // Values between arithmetic with 16 and 32 bits go through internal registers, which
 // saves the conversion (through_internal.cpp).
 void through_internal(std::vector<Instruction>&);
+// Operand s of c[at], which has several lanes, is one number that nobody else reads: it is
+// calculated in an internal register, if one is free. Returns whether it did.
+bool number_inside(std::vector<Instruction>& c, size_t at, int s);
+// Loads operand s of c[at], a uniform vector, into an internal register first.
+bool uniform_inside(std::vector<Instruction>& c, size_t at, int s);
 
 // A dot product takes 16-bit numbers directly from their registers (transforms.cpp).
 void half_dots(std::vector<Instruction>&);

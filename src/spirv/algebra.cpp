@@ -27,9 +27,11 @@ public:
         each([&](const Instruction& i) { test(i); });
         drop_unused();
         each([&](const Instruction& i) { roots(i); });
+        each([&](const Instruction& i) { alike(i); });
         share();
         each([&](const Instruction& i) { product(i); });
         each([&](const Instruction& i) { sum(i); });
+        if (factors) while (accumulate()) index();
         share();
     }
 
@@ -317,6 +319,21 @@ private:
         else emit(spv::OpFDiv, number, {one(number), r}, i.id); // also right for 0
     }
 
+    // A step with vectors whose lanes are all alike needs only one lane.
+    void alike(const Instruction& i) {
+        const uint32_t k = i.op == spv::OpExtInst && i.ops[0] == m.glsl ? i.ops[1] : 0;
+        const bool other = k == GLSLstd450FMin || k == GLSLstd450FMax || k == GLSLstd450FClamp || k == GLSLstd450FMix || k == GLSLstd450Pow || k == GLSLstd450FAbs;
+        const bool plain = i.op == spv::OpFAdd || i.op == spv::OpFSub || i.op == spv::OpFMul || i.op == spv::OpFDiv || i.op == spv::OpVectorTimesScalar || i.op == spv::OpFNegate;
+        if ((!plain && !other) || precise(i.id) || is_steady(i.id) || m.type(i.type).kind != Type::Vector) { out.push_back(i); return; }
+        std::vector<uint32_t> ops = i.ops;
+        for (size_t o = other ? 2 : 0; o < ops.size(); ++o) {
+            ops[o] = repeated(ops[o]);
+            if (m.type_of(ops[o]).kind == Type::Vector) { out.push_back(i); return; }
+        }
+        const Id x = emit(i.op == spv::OpVectorTimesScalar ? spv::OpFMul : i.op, m.type(i.type).element, ops);
+        emit(spv::OpCompositeConstruct, i.type, std::vector<uint32_t>(size_t(m.type(i.type).count), x), i.id);
+    }
+
     // The same calculation twice becomes one.
     void share() {
         std::map<std::tuple<spv::Op, Id, std::vector<uint32_t>>, std::vector<Id>> seen;
@@ -425,6 +442,63 @@ private:
         return false;
     }
 
+    // color * a + color * b, where the color is the same for all pixels and a and b are
+    // single numbers, is color * (a + b).
+    bool color_out(std::vector<Term>& terms) {
+        auto vector = [&](Id x) { return m.type_of(x).kind == Type::Vector; };
+        std::vector<std::vector<Id>> parts(terms.size());
+        for (size_t t = 0; t < terms.size(); ++t) {
+            if (!terms[t].product || !vector(terms[t].id) || m.type_of(terms[t].id).count < 3) continue;
+            std::vector<Id> work{terms[t].id};
+            while (!work.empty()) {
+                const Id id = work.back();
+                work.pop_back();
+                const Instruction* d = is_steady(id) && !precise(id) ? definition(id) : inner(id);
+                if (d && is_product(d->op)) { work.push_back(d->ops[1]); work.push_back(d->ops[0]); }
+                else parts[t].push_back(repeated(id));
+            }
+        }
+        for (size_t first = 0; first < terms.size(); ++first) for (Id c : parts[first]) {
+            if (!vector(c) || !is_steady(c)) continue;
+            std::vector<size_t> with;
+            std::vector<std::vector<Id>> rest;
+            for (size_t t = first; t < terms.size(); ++t) {
+                std::vector<Id> l = parts[t];
+                const auto at = std::find(l.begin(), l.end(), c);
+                if (at == l.end()) continue;
+                l.erase(at);
+                if (l.empty() || std::any_of(l.begin(), l.end(), vector)) continue;
+                with.push_back(t);
+                rest.push_back(l);
+            }
+            if (with.size() < 2) continue;
+            std::vector<Id> outside; // numbers in all of them
+            for (Id x : std::vector<Id>(rest[0])) {
+                if (is_steady(x) || !std::all_of(rest.begin(), rest.end(), [&](const std::vector<Id>& l) { return l.size() > 1 && std::count(l.begin(), l.end(), x); })) continue;
+                for (std::vector<Id>& l : rest) l.erase(std::find(l.begin(), l.end(), x));
+                outside.push_back(x);
+            }
+            const bool minus = std::all_of(with.begin(), with.end(), [&](size_t t) { return terms[t].minus; });
+            std::vector<size_t> order(with.size());
+            for (size_t k = 0; k < order.size(); ++k) order[k] = k;
+            // Something positive must be in front, and products behind what is none.
+            std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return std::pair(terms[with[a]].minus != minus, rest[a].size() > 1) < std::pair(terms[with[b]].minus != minus, rest[b].size() > 1); });
+            Id sum = 0;
+            for (size_t k : order) {
+                std::vector<Id> all, own;
+                for (Id x : rest[k]) (is_steady(x) ? all : own).push_back(x);
+                const Id a = times(join(own), join(all), 0);
+                sum = !sum ? a : emit(terms[with[k]].minus != minus ? spv::OpFSub : spv::OpFAdd, m.value_type[a], {sum, a});
+            }
+            outside.push_back(sum);
+            const Id whole = times(c, join(outside), 0);
+            for (size_t k = with.size(); k-- > 0;) terms.erase(terms.begin() + long(with[k]));
+            terms.push_back({whole, minus, true});
+            return true;
+        }
+        return false;
+    }
+
     Id scale(Id x, Id by) {
         const Instruction* d = is_steady(x) ? nullptr : inner(x);
         if (d && is_product(d->op) && is_steady(d->ops[0]) != is_steady(d->ops[1])) {
@@ -508,6 +582,7 @@ private:
         int fused = 0;
         const int adds = collect(i, false, terms, fused);
         bool changed = false;
+        while (factors && color_out(terms)) changed = true;
         while (factors && factor_out(terms)) changed = true;
         const int products = int(std::count_if(terms.begin(), terms.end(), [](const Term& t) { return t.product; })), fixed = int(std::count_if(terms.begin(), terms.end(), [&](const Term& t) { return is_steady(t.id); })), others = int(terms.size()) - products - std::max(fixed - 1, 0);
         if (!changed && (others ? others - 1 : 0) + products >= adds + products - fused) { out.push_back(i); return; }
@@ -529,6 +604,157 @@ private:
         }
         Id r = terms[0].id;
         for (size_t k = 1; k < terms.size(); ++k) r = emit(terms[k].minus ? spv::OpFSub : spv::OpFAdd, i.type, {r, terms[k].id}, k + 1 == terms.size() ? i.id : 0);
+    }
+
+    // ---- sums that several ways through the program collect ----
+
+    struct Collected {
+        std::map<std::vector<Id>, Id> known;
+        std::set<Id> old;  // phis and sums that are not needed afterwards
+        Id type = 0;
+        bool relaxed = false;
+    };
+    Id put(int b, bool front, spv::Op op, const Collected& c, std::vector<uint32_t> ops) {
+        Instruction i;
+        i.op = op;
+        i.type = c.type;
+        i.id = m.bound++;
+        i.ops = std::move(ops);
+        m.value_type[i.id] = i.type;
+        if (c.relaxed) m.decorations[i.id][spv::DecorationRelaxedPrecision];
+        std::vector<Instruction>& code = f.blocks[size_t(b)].code;
+        code.insert(front ? code.begin() : code.end() - 1, i);
+        return i.id;
+    }
+    bool is_zero(Id id) const {
+        const auto c = m.constants.find(id);
+        if (c == m.constants.end()) return false;
+        if (c->second.op == spv::OpConstantNull) return true;
+        if (c->second.op == spv::OpConstantComposite) return std::all_of(c->second.ops.begin(), c->second.ops.end(), [&](Id x) { return is_zero(x); });
+        return c->second.op == spv::OpConstant && !(c->second.ops[0] & 0x7fffffffu);
+    }
+    // The sum of these values at the end of the block where the last of them is known, 0: does not work
+    Id together(std::vector<Id> list, Collected& c, int depth) {
+        if (depth > 40) return 0;
+        list.erase(std::remove_if(list.begin(), list.end(), [&](Id x) { return is_zero(x); }), list.end());
+        std::vector<Id> fixed;
+        for (bool again = true; again;) {
+            // They all come before the same place, so one block is behind the others.
+            again = false;
+            int last = -1;
+            for (Id x : list) if (block.count(x) && (last < 0 || dominates(f, last, block[x]))) last = block[x];
+            for (size_t k = 0; k < list.size() && !again; ++k) {
+                const Instruction* d = definition(list[k]);
+                if (!d || block[list[k]] != last || d->op != spv::OpFAdd || precise(d->id)) continue;
+                c.old.insert(d->id);
+                const Id a = d->ops[0], b = d->ops[1];
+                list.erase(list.begin() + long(k));
+                for (Id x : {a, b}) if (!is_zero(x)) list.push_back(x);
+                again = true;
+            }
+        }
+        if (list.empty()) return 0;
+        std::sort(list.begin(), list.end());
+        if (list.size() == 1) return list[0];
+        const auto k = c.known.find(list);
+        if (k != c.known.end()) return k->second;
+        int last = -1;
+        for (Id x : list) {
+            if (!block.count(x)) return 0; // a constant
+            if (last < 0 || dominates(f, last, block[x])) last = block[x];
+        }
+        std::vector<Id> phis, plain, before;
+        for (Id x : list) (block[x] != last ? before : definition(x)->op == spv::OpPhi ? phis : plain).push_back(x);
+        if (!plain.empty()) {
+            std::vector<Id> rest = before;
+            rest.insert(rest.end(), phis.begin(), phis.end());
+            Id r = 0;
+            if (!rest.empty() && !(r = together(rest, c, depth + 1))) return 0;
+            for (Id x : plain) r = r ? put(last, false, spv::OpFAdd, c, {r, x}) : x;
+            return c.known[list] = r;
+        }
+        const Block& at = f.blocks[size_t(last)];
+        for (int p : at.previous) if (p >= last) return 0; // a loop
+        const Instruction first = *definition(phis[0]);
+        std::vector<uint32_t> ops;
+        for (size_t q = 0; q < first.ops.size(); q += 2) {
+            std::vector<Id> way = before;
+            for (Id x : phis) {
+                const Instruction& d = *definition(x);
+                size_t s = 0;
+                while (s < d.ops.size() && d.ops[s + 1] != first.ops[q + 1]) s += 2;
+                if (s >= d.ops.size()) return 0;
+                way.push_back(d.ops[s]);
+            }
+            Id r;
+            if (std::all_of(way.begin(), way.end(), [&](Id x) { return is_zero(x); })) r = way[0];
+            else r = together(way, c, depth + 1);
+            if (!r) return 0;
+            ops.push_back(r);
+            ops.push_back(first.ops[q + 1]);
+        }
+        c.old.insert(phis.begin(), phis.end());
+        return c.known[list] = put(last, true, spv::OpPhi, c, ops);
+    }
+    // a + b + c, where different ways through the program added something to a, b and c:
+    // they add it to one sum. Returns whether it changed something.
+    bool accumulate() {
+        std::map<Id, std::vector<Id>> users;
+        for (const Block& b : f.blocks) for (const Instruction& i : b.code) for_each_id(i, [&](Id id, size_t) { users[id].push_back(i.id); });
+        for (size_t b = 0; b < f.blocks.size(); ++b) for (size_t k = 0; k < f.blocks[b].code.size(); ++k) {
+            const Instruction root = f.blocks[b].code[k];
+            here = int(b);
+            if (root.op != spv::OpFAdd || precise(root.id) || m.type(root.type).kind != Type::Vector || m.type(root.type).count < 3) continue;
+            const std::vector<Id>& u = users[root.id];
+            if (u.size() == 1 && definition(u[0]) && is_sum(definition(u[0])->op) && inner(root.id)) continue; // a part of a larger one
+            std::vector<Term> terms;
+            int fused = 0;
+            collect(root, false, terms, fused);
+            // Leaves that are phis or their first lanes
+            std::vector<Id> phis;
+            std::vector<uint32_t> lanes;
+            std::vector<Term> rest;
+            for (const Term& t : terms) {
+                const Instruction* d = t.minus ? nullptr : definition(t.id);
+                std::vector<uint32_t> own;
+                bool ok = d && users[t.id].size() == 1;
+                if (ok && d->op == spv::OpVectorShuffle && d->ops[0] == d->ops[1]) { own.assign(d->ops.begin() + 2, d->ops.end()); d = definition(d->ops[0]); }
+                ok = ok && d && d->op == spv::OpPhi && !precise(d->id) && (phis.empty() || (lanes == own && m.value_type[phis[0]] == d->type));
+                if (!ok) { rest.push_back(t); continue; }
+                lanes = own;
+                phis.push_back(d->id);
+            }
+            if (phis.size() < 2) continue;
+            const Function before = f;
+            Collected c;
+            c.type = m.value_type[phis[0]];
+            c.relaxed = std::all_of(phis.begin(), phis.end(), [&](Id x) { return m.has(x, spv::DecorationRelaxedPrecision); });
+            std::set<Id> ends;
+            for (const Term& t : terms) ends.insert(t.id);
+            Id r = together(phis, c, 0);
+            // Nobody else may need the old sums, else both would be calculated.
+            for (Id x : c.old) for (Id y : users[x]) if (!c.old.count(y) && !ends.count(y) && !(lanes.empty() && std::count(phis.begin(), phis.end(), x))) r = 0;
+            if (!r) { f = before; continue; }
+            out.clear();
+            relaxed = m.has(root.id, spv::DecorationRelaxedPrecision);
+            if (!lanes.empty()) {
+                std::vector<uint32_t> ops{r, r};
+                ops.insert(ops.end(), lanes.begin(), lanes.end());
+                r = emit(spv::OpVectorShuffle, root.type, ops);
+            }
+            rest.insert(rest.begin(), {r, false, false});
+            std::stable_sort(rest.begin(), rest.end(), [&](const Term& x, const Term& y) { return std::tuple(x.minus, x.product, !is_steady(x.id)) < std::tuple(y.minus, y.product, !is_steady(y.id)); });
+            Id sum = rest[0].id;
+            for (size_t q = 1; q < rest.size(); ++q) sum = emit(rest[q].minus ? spv::OpFSub : spv::OpFAdd, root.type, {sum, rest[q].id}, q + 1 == rest.size() ? root.id : 0);
+            std::vector<Instruction>& code = f.blocks[b].code;
+            const size_t at = size_t(std::find_if(code.begin(), code.end(), [&](const Instruction& i) { return i.id == root.id; }) - code.begin());
+            if (rest.size() == 1) for (Block& w : f.blocks) for (Instruction& i : w.code) for_each_id(i, [&](Id id, size_t q) { if (id == root.id) i.ops[q] = sum; });
+            code.erase(code.begin() + long(at));
+            code.insert(code.begin() + long(at), out.begin(), out.end());
+            relaxed = false;
+            return true;
+        }
+        return false;
     }
 };
 
@@ -993,7 +1219,7 @@ bool relax_filters(Module& m) {
     return changed;
 }
 
-// ---- sines and cosines together ----
+// ---- sines and cosines together, and smoothstep ----
 
 namespace {
 struct WaveJoiner {
@@ -1001,13 +1227,41 @@ struct WaveJoiner {
     std::vector<Instruction>& code;
     std::map<Id, size_t> at;
     std::vector<Instruction> more;
+    const std::map<Id, Instruction>* everywhere = nullptr; // what all blocks define
 
     void index() { at.clear(); for (size_t k = 0; k < code.size(); ++k) if (code[k].id) at[code[k].id] = k; }
     const Instruction* definition(Id id) const { const auto d = at.find(id); return d == at.end() ? nullptr : &code[d->second]; }
+    // The same for all pixels: uniforms and what is calculated from them
+    bool steady(Id id, int depth = 0) const {
+        if (m.is_constant(id)) return true;
+        const auto known = everywhere->find(id);
+        if (known == everywhere->end() || depth > 20) return false;
+        const Instruction& d = known->second;
+        if (d.op == spv::OpLoad) {
+            const auto p = everywhere->find(d.ops[0]);
+            const spv::StorageClass c = m.type_of(d.ops[0]).storage;
+            return (c == spv::StorageClassPushConstant || c == spv::StorageClassUniform) && (p == everywhere->end() || (p->second.op == spv::OpAccessChain && std::all_of(p->second.ops.begin() + 1, p->second.ops.end(), [&](Id x) { return m.is_constant(x); })));
+        }
+        if (d.op != spv::OpVectorShuffle && d.op != spv::OpCompositeConstruct && d.op != spv::OpCompositeExtract && !(d.op >= spv::OpSNegate && d.op <= spv::OpDot)) return false;
+        bool r = true;
+        for_each_id(d, [&](Id x, size_t) { r = r && steady(x, depth + 1); });
+        return r;
+    }
     int width(Id id) const { return m.words(m.value_type.at(id)); }
     static bool is_wave(const Module& m, const Instruction& i) {
         return i.op == spv::OpExtInst && i.ops[0] == m.glsl && (i.ops[1] == GLSLstd450Sin || i.ops[1] == GLSLstd450Cos) && !m.has(i.id, spv::DecorationNoContraction);
     }
+    // Its limits are the same for all pixels, so that x * scale + offset is one step.
+    bool is_smooth(const Instruction& i) const {
+        return i.op == spv::OpExtInst && i.ops[0] == m.glsl && i.ops[1] == GLSLstd450SmoothStep && !m.has(i.id, spv::DecorationNoContraction) && !m.has(i.id, spv::DecorationRelaxedPrecision) && steady(i.ops[2]) && steady(i.ops[3]) && !steady(i.ops[4]);
+    }
+    // One number held above, below or between constants
+    bool is_limit(const Instruction& i) const {
+        return i.op == spv::OpExtInst && i.ops[0] == m.glsl && (i.ops[1] == GLSLstd450FMax || i.ops[1] == GLSLstd450FMin || i.ops[1] == GLSLstd450FClamp) && m.type(i.type).kind == Type::Float && !m.has(i.id, spv::DecorationNoContraction)
+            && !m.has(i.id, spv::DecorationRelaxedPrecision) && !steady(i.ops[2]) && std::all_of(i.ops.begin() + 3, i.ops.end(), [&](Id x) { return m.is_constant(x); });
+    }
+    enum Kind { Wave, Smooth, Limit };
+    bool is(Kind k, const Instruction& i) const { return k == Wave ? is_wave(m, i) : k == Smooth ? is_smooth(i) : is_limit(i); }
     bool depends(const Instruction& i, const std::set<Id>& on, std::set<Id>& seen) const {
         if (i.op == spv::OpPhi) return false; // what comes from another round
         bool r = false;
@@ -1070,14 +1324,79 @@ struct WaveJoiner {
         }
         return x;
     }
-    bool step() {
+    Id repeat(Id number, Id type, int lanes, float v) { return lanes == 1 ? constant(number, v) : keep(spv::OpConstantComposite, type, std::vector<uint32_t>(size_t(lanes), constant(number, v))); }
+    Id waves(const std::vector<Instruction>& group, Id number, Id type, int lanes) {
+        std::vector<uint32_t> angles, factors, offsets;
+        for (const Instruction& g : group) {
+            float factor = 0.15915494309f;
+            angles.push_back(without_factor(g.ops[2], factor));
+            for (int l = 0; l < width(g.id); ++l) {
+                factors.push_back(constant(number, factor));
+                offsets.push_back(constant(number, g.ops[1] == GLSLstd450Sin ? 0.25f : 0.5f));
+            }
+        }
+        auto all = [&](float v) { return repeat(number, type, lanes, v); };
+        // cos(2 pi t) as in Generator::cos_turns, but half a turn is added at once
+        const Id x = angles.size() == 1 ? angles[0] : add(spv::OpCompositeConstruct, type, angles);
+        const Id turns = add(spv::OpFAdd, type, {add(spv::OpFMul, type, {x, keep(spv::OpConstantComposite, type, factors)}), keep(spv::OpConstantComposite, type, offsets)});
+        const Id part = add(spv::OpFSub, type, {add(spv::OpExtInst, type, {m.glsl, GLSLstd450Fract, turns}), all(0.5f)});
+        const Id z = add(spv::OpFSub, type, {all(0.25f), add(spv::OpExtInst, type, {m.glsl, GLSLstd450FAbs, part})});
+        const Id square = add(spv::OpFMul, type, {z, z});
+        Id r = all(-15.0946426f);
+        for (const float c : {42.0586939f, -76.7058597f, 81.6052493f, -41.3417022f, 6.28318531f}) r = add(spv::OpFAdd, type, {add(spv::OpFMul, type, {r, square}), all(c)});
+        r = add(spv::OpFMul, type, {r, z});
+        return r;
+    }
+    // t = x * scale + offset between 0 and 1, then t * t * (3 - 2 * t)
+    Id smooth(const std::vector<Instruction>& group, Id number, Id type, int lanes) {
+        std::vector<uint32_t> values, scales, offsets;
+        for (const Instruction& g : group) {
+            const int n = width(g.id);
+            Id x = g.ops[4], low = g.ops[2];
+            Id scale = add(spv::OpFDiv, g.type, {repeat(number, g.type, n, 1), add(spv::OpFSub, g.type, {g.ops[3], low})});
+            // x = y * a + b with steady a and b goes into the same step.
+            const Instruction* d = n == 1 ? definition(x) : nullptr;
+            if (d && (d->op == spv::OpFAdd || d->op == spv::OpFSub) && !m.has(x, spv::DecorationNoContraction) && steady(d->ops[1])) {
+                low = add(d->op == spv::OpFAdd ? spv::OpFSub : spv::OpFAdd, g.type, {low, d->ops[1]});
+                x = d->ops[0];
+                d = definition(x);
+            } else if (d && d->op == spv::OpFAdd && !m.has(x, spv::DecorationNoContraction) && steady(d->ops[0])) {
+                low = add(spv::OpFSub, g.type, {low, d->ops[0]});
+                x = d->ops[1];
+                d = definition(x);
+            }
+            offsets.push_back(add(spv::OpFNegate, g.type, {add(spv::OpFMul, g.type, {low, scale})}));
+            if (d && d->op == spv::OpFMul && !m.has(x, spv::DecorationNoContraction) && steady(d->ops[0]) != steady(d->ops[1])) {
+                const size_t k = steady(d->ops[0]) ? 0 : 1;
+                scale = add(spv::OpFMul, g.type, {scale, d->ops[k]});
+                x = d->ops[1 - k];
+            }
+            values.push_back(x);
+            scales.push_back(scale);
+        }
+        auto all = [&](std::vector<uint32_t>& l) { return l.size() == 1 ? l[0] : add(spv::OpCompositeConstruct, type, l); };
+        const Id t = add(spv::OpExtInst, type, {m.glsl, GLSLstd450FClamp, add(spv::OpFAdd, type, {add(spv::OpFMul, type, {all(values), all(scales)}), all(offsets)}), repeat(number, type, lanes, 0), repeat(number, type, lanes, 1)});
+        const Id square = add(spv::OpFMul, type, {t, t});
+        return add(spv::OpFMul, type, {square, add(spv::OpFAdd, type, {add(spv::OpFMul, type, {t, repeat(number, type, lanes, -2)}), repeat(number, type, lanes, 3)})});
+    }
+    Id limits(const std::vector<Instruction>& group, Id type) {
+        std::vector<uint32_t> ops{m.glsl, group[0].ops[1]};
+        for (size_t o = 2; o < group[0].ops.size(); ++o) {
+            std::vector<uint32_t> l;
+            for (const Instruction& g : group) l.push_back(g.ops[o]);
+            ops.push_back(o == 2 ? add(spv::OpCompositeConstruct, type, l) : keep(spv::OpConstantComposite, type, l));
+        }
+        return add(spv::OpExtInst, type, ops);
+    }
+    bool step(Kind kind) {
+        const int most = kind == Limit ? 2 : 4;
         for (size_t first = 0; first < code.size(); ++first) {
-            if (!is_wave(m, code[first])) continue;
+            if (!is(kind, code[first])) continue;
             std::vector<Instruction> group{code[first]};
             std::set<Id> ids{code[first].id};
             int lanes = width(code[first].id);
             for (size_t k = first + 1; k < code.size(); ++k) {
-                if (!is_wave(m, code[k]) || lanes + width(code[k].id) > 4) continue;
+                if (!is(kind, code[k]) || lanes + width(code[k].id) > most || (kind == Limit && code[k].ops[1] != code[first].ops[1])) continue;
                 std::set<Id> seen, back;
                 bool ok = !depends(code[k], ids, seen);
                 for (const Instruction& g : group) ok = ok && !depends(g, {code[k].id}, back);
@@ -1086,33 +1405,16 @@ struct WaveJoiner {
                 ids.insert(code[k].id);
                 lanes += width(code[k].id);
             }
-            if (group.size() == 1 && lanes < 3) continue;
+            if (group.size() == 1 && (kind == Limit || (kind == Wave && lanes < 3))) continue;
             const Type& t = m.type(group[0].type);
-            const Id number = t.kind == Type::Vector ? t.element : group[0].type, type = vector(number, lanes);
+            const Id number = t.kind == Type::Vector ? t.element : group[0].type, type = lanes == 1 ? number : vector(number, lanes);
             more.clear();
-            std::vector<uint32_t> angles, factors, offsets;
-            for (const Instruction& g : group) {
-                float factor = 0.15915494309f;
-                angles.push_back(without_factor(g.ops[2], factor));
-                for (int l = 0; l < width(g.id); ++l) {
-                    factors.push_back(constant(number, factor));
-                    offsets.push_back(constant(number, g.ops[1] == GLSLstd450Sin ? 0.25f : 0.5f));
-                }
-            }
-            auto all = [&](float v) { return keep(spv::OpConstantComposite, type, std::vector<uint32_t>(size_t(lanes), constant(number, v))); };
-            // cos(2 pi t) as in Generator::cos_turns, but half a turn is added at once
-            const Id x = angles.size() == 1 ? angles[0] : add(spv::OpCompositeConstruct, type, angles);
-            const Id turns = add(spv::OpFAdd, type, {add(spv::OpFMul, type, {x, keep(spv::OpConstantComposite, type, factors)}), keep(spv::OpConstantComposite, type, offsets)});
-            const Id part = add(spv::OpFSub, type, {add(spv::OpExtInst, type, {m.glsl, GLSLstd450Fract, turns}), all(0.5f)});
-            const Id z = add(spv::OpFSub, type, {all(0.25f), add(spv::OpExtInst, type, {m.glsl, GLSLstd450FAbs, part})});
-            const Id square = add(spv::OpFMul, type, {z, z});
-            Id r = all(-15.0946426f);
-            for (const float c : {42.0586939f, -76.7058597f, 81.6052493f, -41.3417022f, 6.28318531f}) r = add(spv::OpFAdd, type, {add(spv::OpFMul, type, {r, square}), all(c)});
-            r = add(spv::OpFMul, type, {r, z});
+            const Id r = kind == Wave ? waves(group, number, type, lanes) : kind == Smooth ? smooth(group, number, type, lanes) : limits(group, type);
             uint32_t l = 0;
             for (const Instruction& g : group) {
                 const uint32_t n = uint32_t(width(g.id));
-                if (n == 1) add(spv::OpCompositeExtract, g.type, {r, l}, g.id);
+                if (n == uint32_t(lanes)) more.back().id = g.id; // the last step gets the name
+                else if (n == 1) add(spv::OpCompositeExtract, g.type, {r, l}, g.id);
                 else {
                     std::vector<uint32_t> ops{r, r};
                     for (uint32_t k = 0; k < n; ++k) ops.push_back(l + k);
@@ -1145,17 +1447,20 @@ struct WaveJoiner {
 };
 } // namespace
 
-void join_waves(Module& m) {
-    for (Function& f : m.functions)
+void join_waves(Module& m, bool limits) {
+    for (Function& f : m.functions) {
+        std::map<Id, Instruction> defined;
+        for (const Block& b : f.blocks) for (const Instruction& i : b.code) if (i.id) defined[i.id] = i;
         for (Block& b : f.blocks) {
             // Without writes to memory the order is free. Outputs may be written, if nothing reads them.
             auto output = [&](const Instruction& i) { return m.type_of(i.ops[0]).storage == spv::StorageClassOutput; };
             if (std::any_of(b.code.begin(), b.code.end(), [&](const Instruction& i) {
                     return i.op == spv::OpFunctionCall || i.op == spv::OpCopyMemory || (i.op == spv::OpStore && !output(i)) || (i.op == spv::OpLoad && output(i)); })) continue;
-            WaveJoiner j{m, b.code, {}, {}};
+            WaveJoiner j{m, b.code, {}, {}, &defined};
             j.index();
-            while (j.step()) {}
+            while (j.step(WaveJoiner::Wave) || j.step(WaveJoiner::Smooth) || (limits && j.step(WaveJoiner::Limit))) {}
         }
+    }
 }
 
 void join_extremes(Module& m) {
@@ -1163,7 +1468,7 @@ void join_extremes(Module& m) {
         std::map<Id, int> uses;
         for (const Block& b : f.blocks) for (const Instruction& i : b.code) for_each_id(i, [&](Id id, size_t) { ++uses[id]; });
         for (Block& b : f.blocks) {
-            WaveJoiner j{m, b.code, {}, {}};
+            WaveJoiner j{m, b.code, {}, {}, nullptr};
             j.index();
             std::map<std::pair<Id, Id>, Id> pairs; // the largest and the least of the same numbers share them
             auto extreme = [&](const Instruction& i) {

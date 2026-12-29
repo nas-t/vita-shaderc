@@ -20,8 +20,10 @@ bool relax_filters(Module&);
 // The least and the largest of four or more numbers: two pairs at a time.
 void join_extremes(Module&);
 
-// Sines and cosines that do not need each other are calculated in one vector.
-void join_waves(Module&);
+// Sines and cosines that do not need each other are calculated in one vector, smoothstep
+// with limits that are the same for all pixels as well. The scale and the offset of its
+// first step are uniforms then. limits: also pairs of max, min and clamp with constants.
+void join_waves(Module&, bool limits);
 
 // Where rgb and alpha take the same step with values that lie together, one step does both.
 bool join_alpha(Module&);

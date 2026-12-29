@@ -369,6 +369,7 @@ private:
                     both = Instruction();
                     both.op = Opcode::Dual;
                     both.both = {named(a), named(b)};
+                    both.imm = extra;
                     both.helpers = both.both[0].helpers || both.both[1].helpers;
                     return true;
                 }

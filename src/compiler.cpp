@@ -14,12 +14,11 @@
 
 namespace vsc {
 namespace {
-// Instructions that take time, which empty ones and waits do not, and three more for every texel with 32-bit numbers. Measured: nine of them for each pixel took 11 ms longer than with 16 bits.
+// The steps, each of which counts four times, and three more for every texel with 32-bit numbers. Measured: nine of them for each pixel took 11 ms longer than with 16 bits.
 size_t cost(const gxm::Metadata& p) {
-    size_t n = 0;
-    for (const uint64_t w : p.primary) n += w >> 48 != 0xf920 && !(w >> 56 == 0xf8 && (w >> 38 & 7) == 5);
-    for (const uint64_t w : p.primary) if (w >> 59 == 28 && (w >> 46 & 3) == 3) n += 3;
-    for (const gxm::Iterator& i : p.iterators) if (i.unit >= 0 && !i.half) n += 3;
+    size_t n = p.expense;
+    for (const uint64_t w : p.primary) if (w >> 59 == 28 && (w >> 46 & 3) == 3) n += 12;
+    for (const gxm::Iterator& i : p.iterators) if (i.unit >= 0 && !i.half) n += 12;
     return n;
 }
 
@@ -35,16 +34,16 @@ void translate(Result& r, const Options& o, Target target) {
     std::string problem_of_first;
     enum { None, Simple, Factors };
     std::vector<std::vector<uint32_t>> known; // else a translation would come out the same again
-    for (int variant = 0; variant < 12; ++variant) {
+    for (int variant = 0; variant < 24; ++variant) {
         const int algebra = Factors - variant % 6 / 2;
-        const bool filters = variant >= 6;
+        const bool filters = variant % 12 >= 6, limits = variant >= 12;
         const bool join = !(variant & 1);
-        if (!o.optimize && (algebra || join)) continue;
+        if ((!o.optimize && (algebra || join)) || (limits && !algebra)) continue;
         spirv::Module p = spirv::parse(r.optimized);
-        if (filters && (!o.optimize || !o.mediump || !o.half || !o.wide || !spirv::relax_filters(p))) break;
+        if (filters && (!o.optimize || !o.mediump || !o.half || !o.wide || !spirv::relax_filters(p))) continue;
         if (o.optimize) spirv::join_conditions(p);
         for (spirv::Function& f : p.functions) spirv::analyze_control_flow(f);
-        if (algebra) { spirv::join_waves(p); spirv::join_extremes(p); }
+        if (algebra) { spirv::join_waves(p, limits); spirv::join_extremes(p); }
         if (algebra) spirv::simplify_algebra(p, algebra == Factors);
         if (join && (!o.mediump || !spirv::join_alpha(p))) continue;
         if (o.optimize) { spirv::order_discards(p); spirv::order_color(p); }

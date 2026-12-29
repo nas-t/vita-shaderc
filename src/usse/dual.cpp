@@ -329,6 +329,7 @@ void pair_up(std::vector<Instruction>& c) {
                     both.op = Opcode::Dual;
                     both.helpers = c[k].helpers || c[j].helpers;
                     both.both = {c[k], c[j]};
+                    both.imm = extra;
                     const size_t stays = up ? k : j, goes = up ? j : k;
                     c[stays] = both;
                     all[stays] = effects(both);

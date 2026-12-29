@@ -249,6 +249,35 @@ bool skip_unpack(std::vector<Instruction>& c, const std::vector<Effects>& e, con
 
 } // namespace
 
+bool uniform_inside(std::vector<Instruction>& c, size_t at, int s) {
+    const Operand o = c[at].s[s];
+    if (!c[at].wide || c[at].half || o.r.bank != Bank::Secondary || (o.r.n & 1)) return false;
+    std::vector<Effects> e;
+    for (const Instruction& i : c) e.push_back(effects(i));
+    const int n = free_internal(e, liveness(c, e), at, at);
+    if (n < 0) return false;
+    Instruction load;
+    load.op = Opcode::LoadInternal;
+    load.d = {Bank::Internal, n};
+    load.mask = 0;
+    load.helpers = c[at].helpers;
+    load.s[0].r = o.r;
+    load.s[1].r = {o.r.bank, o.r.n + 2};
+    uint8_t pick[4] = {0, 1, 2, 3};
+    for (int l = 0; l < width(c[at].mask); ++l) {
+        if (!(c[at].mask >> l & 1)) continue;
+        if (o.pick[l] > 3) return false;
+        load.mask |= uint8_t(1 << l);
+        load.sel[l] = o.pick[l];
+    }
+    Operand to;
+    if (!takes_internal(c[at], s, pick, to)) return false;
+    to.r.n = n;
+    c[at].s[s] = to;
+    c.insert(c.begin() + long(at), load);
+    return true;
+}
+
 void through_internal(std::vector<Instruction>& c) {
     bool gathered = false; // the order was changed, but this has not helped yet
     std::vector<Instruction> before;

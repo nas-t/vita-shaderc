@@ -57,7 +57,8 @@ struct Instruction {
     int wide = 0;          // Mad to Max with up to four lanes; more than two only to an internal register. 2: the form of
                            // Mad where b is anywhere and the others in internal registers
     int predicate = 0;     // 0 always, 1 to 3: p0 to p2, 5 and 6: not p0 and not p1
-    int imm = 0;           // Unpack, Pack: part; bit operations: value of b if it is immediate; Label, Branch: label; Fetch: words
+    int imm = 0;           // Unpack, Pack: part; bit operations: value of b if it is immediate; Label, Branch: label; Fetch: words; Dual: words of internal
+                           // registers that are lost, four bits each
     int dims = 0;          // Sample: coordinates; Dot: components
     int lod = 0;           // Sample: 0 implicit, 1 bias, 2 explicit, 3 gradients (x and y of both in four words)
     bool reversed = false; // Test with two operands: tests b - a in place of a - b
@@ -86,6 +87,9 @@ int unit(Reg, int component = 0);
 bool is_memory(Opcode);       // finishes later, needs a Wait before its result is used
 bool ends_block(Opcode);      // nothing moves across it
 size_t work(const std::vector<Instruction>&);  // instructions that take time: empty ones and waits do not (measured)
+// For comparing versions of a program: without branches back, the longest way counts three times and
+// the whole program once, otherwise the whole counts four times.
+size_t expense(const std::vector<Instruction>&);
 bool can_forbid_switch(Opcode);
 
 } // namespace vsc::usse

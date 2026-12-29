@@ -318,6 +318,37 @@ bool is_needless_sum(const std::vector<Instruction>& c, const std::vector<Effect
 
 } // namespace
 
+void drop_needless(std::vector<Instruction>& c) {
+    auto same = [](const Instruction& i) {
+        if (!is_copy(i) || i.predicate) return false;
+        if (i.op != Opcode::MovPair) return i.s[0].r == i.d;
+        if ((i.s[0].r.n & ~1) != (i.d.n & ~1) || i.s[0].r.bank != i.d.bank) return false;
+        return i.s[0].lanes == Lanes::XY || (i.mask == 1 && i.s[0].lanes == Lanes::XX) || (i.mask == 2 && i.s[0].lanes == Lanes::YY);
+    };
+    for (size_t k = c.size(); k-- > 0;) {
+        if (!same(c[k])) continue;
+        if (c[k].no_switch) { // the instruction in front takes the mark
+            if (!k || !can_forbid_switch(c[k - 1].op)) continue;
+            c[k - 1].no_switch = true;
+        }
+        c.erase(c.begin() + long(k));
+    }
+    // if (p) go to a; go to b; a:
+    for (size_t k = 0; k + 2 < c.size(); ++k) {
+        const int p = c[k].predicate;
+        size_t n = k + 1;
+        while (n < c.size() && c[n].op == Opcode::Nop) ++n;
+        if (c[k].op != Opcode::Branch || (p != 1 && p != 2 && p != 5 && p != 6) || n + 1 >= c.size() || c[n].op != Opcode::Branch || c[n].predicate) continue;
+        size_t to = n + 1;
+        while (to < c.size() && c[to].op == Opcode::Label && c[to].imm != c[k].imm) ++to;
+        if (to == c.size() || c[to].op != Opcode::Label) continue;
+        c[k].imm = c[n].imm;
+        c[k].predicate = p < 4 ? p + 4 : p - 4;
+        c[k].apart = c[k].apart || c[n].apart;
+        c.erase(c.begin() + long(k) + 1, c.begin() + long(n) + 1);
+    }
+}
+
 void simplify(std::vector<Instruction>& c) {
     for (bool again = true; again;) {
         again = false;
@@ -632,14 +663,79 @@ void remove_short_branches(std::vector<Instruction>& c) {
     }
 }
 
-bool output_steps(std::vector<Instruction>& c, int early, bool& early_half) {
-    // The last straight piece, which ends with the colour
-    size_t first = c.size();
+bool split_end(std::vector<Instruction>& c, int label) {
+    size_t at = c.size();
+    while (at > 0 && !ends_block(c[at - 1].op)) --at;
+    if (at-- == 0 || c[at].op != Opcode::Label || at == 0 || c[at - 1].op == Opcode::Label) return false;
+    const std::vector<Instruction> tail(c.begin() + long(at) + 1, c.end());
+    if (tail.empty() || tail.size() > 4 || std::any_of(tail.begin(), tail.end(), [](const Instruction& i) { return (i.op >= Opcode::Sample) || i.predicate; })) return false;
+    int ways = 0;
+    for (const Instruction& i : c) if (i.op == Opcode::Branch && i.imm == c[at].imm) { if (i.predicate) return false; ++ways; }
+    if (!ways || ways > 3) return false;
+    std::vector<Instruction> r;
+    for (size_t k = 0; k < at; ++k) {
+        const bool leaves = c[k].op == Opcode::Branch && c[k].imm == c[at].imm;
+        if (leaves) r.insert(r.end(), tail.begin(), tail.end());
+        r.push_back(c[k]);
+        if (leaves) r.back().imm = label;
+    }
+    if (c[at - 1].op != Opcode::Branch || c[at - 1].predicate) r.insert(r.end(), tail.begin(), tail.end());
+    Instruction end;
+    end.op = Opcode::Label;
+    end.imm = label;
+    r.push_back(end);
+    end = {};
+    end.op = Opcode::Nop;
+    r.push_back(end);
+    // The colour takes uniforms from where they are, not from copies.
+    for (size_t k = 0; k < r.size(); ++k) {
+        Instruction p = r[k];
+        if (p.op != Opcode::PackHalf || p.predicate || p.s[0].neg || p.s[0].abs || p.s[1].neg || p.s[1].abs) continue;
+        std::vector<Reg> pairs;
+        bool ok = true, any = false;
+        for (int l = 0; l < 4 && ok; ++l) {
+            if (!(p.mask >> l & 1)) continue;
+            const Reg& s = p.s[p.sel[l] >> 1].r;
+            if (s.bank == Bank::Internal) { ok = false; break; }
+            Reg w{s.bank, (s.n & ~1) + (p.sel[l] & 1)};
+            for (size_t q = k; q-- > 0 && !ends_block(r[q].op);) {
+                const Effects e = effects(r[q]);
+                if (!std::count(e.writes.begin(), e.writes.end(), unit(w))) continue;
+                Instruction from = r[q];
+                const Reg source = from.s[0].r;
+                if (source.bank != Bank::Secondary) break;
+                from.s[0].r.bank = Bank::Primary; // is_copy knows registers of the program itself
+                if (!is_copy(from)) break;
+                const int lane = w.n - from.d.n;
+                const int word = from.op != Opcode::MovPair ? source.n : (source.n & ~1) + (from.s[0].lanes == Lanes::YY || (from.s[0].lanes == Lanes::XY && lane) || (from.s[0].lanes == Lanes::YX && !lane));
+                w = {Bank::Secondary, word};
+                any = true;
+                break;
+            }
+            const Reg pair{w.bank, w.n & ~1};
+            auto t = std::find(pairs.begin(), pairs.end(), pair);
+            if (t == pairs.end()) { pairs.push_back(pair); t = pairs.end() - 1; }
+            if (pairs.size() > 2) ok = false;
+            else p.sel[l] = uint8_t(2 * (t - pairs.begin()) + (w.n & 1));
+        }
+        if (!ok || !any) continue;
+        for (size_t s = 0; s < 2; ++s) p.s[s].r = pairs[std::min(s, pairs.size() - 1)];
+        r[k] = p;
+    }
+    c = std::move(r);
+    simplify(c);
+    return true;
+}
+
+namespace {
+// The last step of the straight piece in front of c[end], which ends with the colour
+bool colour_step(std::vector<Instruction>& c, size_t end, int early, bool& early_half) {
+    size_t first = end;
     while (first > 0 && !ends_block(c[first - 1].op)) --first;
     const Reg out{Bank::Primary, 0};
     auto writes_out = [&](const Instruction& i) { const Effects e = effects(i); return std::count(e.writes.begin(), e.writes.end(), unit(out)) + std::count(e.writes.begin(), e.writes.end(), unit({out.bank, 1})) > 0; };
     size_t colour = c.size(), alpha = c.size();
-    for (size_t k = c.size(); k-- > first;) {
+    for (size_t k = end; k-- > first;) {
         if (!writes_out(c[k])) continue;
         const Instruction& i = c[k];
         if (i.op != Opcode::PackHalf || i.d != out || i.predicate) break;
@@ -664,6 +760,11 @@ bool output_steps(std::vector<Instruction>& c, int early, bool& early_half) {
         const Effects e = effects(c[k]);
         if (k != colour) for (int u : e.reads) if (std::count(open.begin(), open.end(), u)) return false;
         for (int u : e.writes) open.erase(std::remove(open.begin(), open.end(), u), open.end());
+    }
+    for (int s = 0; s < (x.op == Opcode::Mad ? 3 : 2); ++s) {
+        if (number_inside(c, at, s)) x = c[at];
+        // The load often becomes a part of another instruction.
+        if (uniform_inside(c, at, s)) return colour_step(c, end + 1, early, early_half);
     }
     x.half = true;
     x.wide = 1;
@@ -724,8 +825,21 @@ bool output_steps(std::vector<Instruction>& c, int early, bool& early_half) {
         if (k == sample) r.back().half = true;
     }
     c = std::move(r);
-    early_half = from_early;
+    early_half = early_half || from_early;
     return true;
+}
+} // namespace
+
+bool output_steps(std::vector<Instruction>& c, int early, bool& early_half) {
+    if (c.size() < 2 || c.back().op != Opcode::Nop || c[c.size() - 2].op != Opcode::Label) return colour_step(c, c.size(), early, early_half);
+    const int label = c[c.size() - 2].imm; // where split_end() lets all ways meet
+    bool any = false;
+    for (size_t k = c.size() - 1; k-- > 0;)
+        if ((c[k].op == Opcode::Label || c[k].op == Opcode::Branch) && c[k].imm == label) {
+            std::vector<Instruction> x = c;
+            if (colour_step(x, k, early, early_half)) { c = std::move(x); any = true; }
+        }
+    return any;
 }
 
 } // namespace vsc::usse

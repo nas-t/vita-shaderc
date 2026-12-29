@@ -1,6 +1,7 @@
 #include "vita_shaderc/usse/instruction.hpp"
 
 #include <algorithm>
+#include <map>
 
 namespace vsc::usse {
 
@@ -15,6 +16,24 @@ int unit(Reg r, int component) {
 bool is_memory(Opcode o) { return o == Opcode::Sample || o == Opcode::Fetch; }
 size_t work(const std::vector<Instruction>& c) {
     return size_t(std::count_if(c.begin(), c.end(), [](const Instruction& i) { return i.op != Opcode::Nop && i.op != Opcode::NopEnd && i.op != Opcode::Wait; }));
+}
+size_t expense(const std::vector<Instruction>& c) {
+    auto time = [](const Instruction& i) { return size_t(i.op != Opcode::Nop && i.op != Opcode::NopEnd && i.op != Opcode::Wait && i.op != Opcode::Label); };
+    size_t all = 0;
+    for (const Instruction& i : c) all += time(i);
+    std::vector<size_t> longest(c.size() + 1); // from here to the end
+    std::map<int, size_t> labels;
+    for (size_t k = c.size(); k-- > 0;) {
+        size_t behind = longest[k + 1];
+        if (c[k].op == Opcode::Label) labels[c[k].imm] = behind;
+        if (c[k].op == Opcode::Branch) {
+            const auto to = labels.find(c[k].imm);
+            if (to == labels.end()) return 4 * all;
+            behind = c[k].predicate ? std::max(behind, to->second) : to->second;
+        }
+        longest[k] = behind + time(c[k]);
+    }
+    return 3 * longest[0] + all;
 }
 bool ends_block(Opcode o) { return o >= Opcode::Branch; }
 bool can_forbid_switch(Opcode o) { return !is_memory(o) && !(o >= Opcode::Test); }
@@ -43,6 +62,7 @@ Effects effects(const Instruction& i) {
             e.reads.insert(e.reads.end(), o.reads.begin(), o.reads.end());
             e.writes.insert(e.writes.end(), o.writes.begin(), o.writes.end());
         }
+        for (int k = 0; k < 12; ++k) if (i.imm >> k & 1) e.writes.push_back(1024 + k);
         return e;
     }
     if (i.wide && i.half) {

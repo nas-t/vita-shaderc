@@ -23,7 +23,10 @@ There is no intermediate representation of our own. `backend/value_mapping` is a
    x * (a + b * y)). (x - a) * b becomes x * b - a * b if a and b are the same for all pixels, and dot products that differ
    only in signs, also those in `reflect` and `refract`, are calculated once. Powers with small whole exponents become products.
    Sines and cosines of a block that do not need each other are calculated in one vector (`join_waves`), and the least and
-   the largest of four or more numbers two pairs at a time (`join_extremes`).
+   the largest of four or more numbers two pairs at a time (`join_extremes`). `smoothstep` with limits that are the same for
+   all pixels takes its scale and offset from the secondary program, and several of them share one vector. A colour of that
+   kind that several numbers multiply is taken out of their sum (`color_out`). Where different ways through the program add
+   something to several sums and only the total of these counts, they add it to one sum (`accumulate`).
 3. **Use of values.** For every component: needed or not, first and last position. Work that only depends on
    uniforms moves to the secondary program, which runs once for each draw call.
 4. **Translation.** Blocks are visited in order. Registers are taken when a value appears and given back
@@ -62,14 +65,15 @@ There is no intermediate representation of our own. `backend/value_mapping` is a
    `half_dots` lets a dot product load 16-bit numbers directly. `widen` may also take two instructions with two lanes each
    in place of two loads and one instruction.
    Several versions of a program are translated to the end and the shortest one is taken, without counting `nop` and Wait,
-   which take no time: with and without `widen`, which
+   which take no time. In a program with branches the longest way counts most (`usse::expense`). The versions are: with and without `widen`, which
    also runs a second time and rates each step by the length behind the scheduler, with the textures early
    (`early_textures`) or late (`late_textures`), and with or without `output_steps`. The best ones go through the search
    for a better order. One version puts two numbers that later form a vector into a pair of registers from the start
    (`find_partners`). This takes most of the time of the compiler.
    `join_tests` calculates max(x, 0) and its test in one instruction.
    `usse::output_steps` lets the last step write the colour with 16 bits itself, `usse::discard_early` moves work that only
-   the colour needs behind the `kill`, and `usse::share_places` gives the temporaries new places, so that fewer are used.
+   the colour needs behind the `kill`. `usse::split_end` writes the colour at the end of each way through the program, so that
+   `output_steps` can work there, too. `usse::share_places` gives the temporaries new places, so that fewer are used.
 6. **Scheduling.** Every straight piece is ordered by the longest chain; texture reads go early and their
    users late. Then waits are inserted, and marks that keep a thread running while an internal register is in use.
    `usse/dual` puts two operations into one instruction where the units and operands allow it. For the shortest version
@@ -78,7 +82,7 @@ There is no intermediate representation of our own. `backend/value_mapping` is a
 7. **Encoder** and **GXP writer.**
 
 What pays depends on the shader. So `compiler.cpp` translates the program several times (three levels of algebra, each with
-and without joining the steps of colour and alpha, calculating constant components at once, and 16-bit arithmetic for
+and without joining the steps of colour and alpha, pairs of `max`, `min` or `clamp` with constants in one vector or not, calculating constant components at once, and 16-bit arithmetic for
 `mediump`) and takes the cheapest result: the one with the fewest instructions, where a texel with 32-bit numbers
 counts as three more. Versions that would come out the
 same are left out.
