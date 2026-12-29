@@ -21,7 +21,7 @@ There is no intermediate representation of our own. `backend/value_mapping` is a
    others can share, the same calculation is done once, factors that are the same for all pixels are multiplied
    first, sums are ordered so that products join them, and common factors are taken out (a * x + b * x * y becomes
    x * (a + b * y)). (x - a) * b becomes x * b - a * b if a and b are the same for all pixels, and dot products that differ
-   only in signs, also the one in `reflect`, are calculated once.
+   only in signs, also those in `reflect` and `refract`, are calculated once. Powers with small whole exponents become products.
 3. **Use of values.** For every component: needed or not, first and last position. Work that only depends on
    uniforms moves to the secondary program, which runs once for each draw call.
 4. **Translation.** Blocks are visited in order. Registers are taken when a value appears and given back
@@ -53,6 +53,12 @@ There is no intermediate representation of our own. `backend/value_mapping` is a
    output and an operand lies in the output only.
    In the same file, `join_alpha` lets the last step of a colour write a constant alpha of 0 or 1 as well, and `join_copies`
    makes one instruction of two copies, or of two equal operations, whose results are the two registers of a pair.
+   `square_inside` reads both factors of a squared length from the internal register, so that a second operation fits
+   into the instruction.
+   Several versions of a program are translated to the end and the shortest one is taken: with and without `widen`, which
+   also runs a second time and rates each step by the length behind the scheduler, with the textures early
+   (`early_textures`) or late (`late_textures`), and with or without `output_steps`. The best ones go through the search
+   for a better order. This takes most of the time of the compiler.
    `join_tests` calculates max(x, 0) and its test in one instruction.
    `usse::output_steps` lets the last step write the colour with 16 bits itself, `usse::discard_early` moves work that only
    the colour needs behind the `kill`, and `usse::share_places` gives the temporaries new places, so that fewer are used.

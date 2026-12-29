@@ -25,7 +25,8 @@ void remove_short_branches(std::vector<Instruction>&);
 bool texture_to_output(std::vector<Instruction>&);
 // Joins arithmetic with one and two numbers to instructions with up to four
 // (widen.cpp). Runs behind the others and in front of the scheduler.
-void widen(std::vector<Instruction>&);
+// steps: how long a straight piece is in the end. Then it tries more versions, also some that are longer at first.
+void widen(std::vector<Instruction>&, const std::function<size_t(const std::vector<Instruction>&)>& steps = {});
 // Reads all textures of a straight piece first, into registers of their own, so
 // that they do not interrupt the arithmetic. Pays only together with widen().
 // Reads textures with 16-bit numbers and adds them up like that, if the colour
@@ -43,6 +44,8 @@ int share_places(std::vector<Instruction>&, int primary);
 void pair_up(std::vector<Instruction>&);
 // schedule() and pair_up(), and then up to `effort` other orders for every piece (ordering.cpp)
 void arrange(std::vector<Instruction>&, int effort);
+// The opposite: arithmetic that needs no texel of its piece comes first, so that nothing interrupts it.
+bool late_textures(std::vector<Instruction>&);
 bool early_textures(std::vector<Instruction>&, int most_registers);
 
 // Moves work that only the colour needs behind the end of discarded pixels.
@@ -60,6 +63,8 @@ bool output_steps(std::vector<Instruction>&, int early, bool& early_half);
 // saves the conversion (through_internal.cpp).
 void through_internal(std::vector<Instruction>&);
 
+// The square of a vector takes both operands from the internal register, if they are the same words (transforms.cpp).
+void square_inside(std::vector<Instruction>&);
 // Dot products that feed others or an output (transforms.cpp)
 void shorten_transforms(std::vector<Instruction>&);
 // Two copies of single words for one pair become one instruction. For the end: single copies fit into others.

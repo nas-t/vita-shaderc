@@ -734,54 +734,79 @@ void Generator::finish() {
         usse::finish(c);
     };
     if (data_words() > layout.data_words) return; // this translation is repeated with more room
-    std::vector<usse::Instruction> wide = body, early = body, half = body, raw = body; // raw: in front of the scheduler
-    // Many orders only for the best one, and only if this translation is not repeated
+    // Several versions of the program; the one that ends up shortest is taken.
+    using Code = std::vector<usse::Instruction>;
+    // Many orders only if this translation is not repeated
     const int effort = options.schedule && options.optimize && options.wide && data_words() <= layout.data_words ? 200 : 0;
-    auto search = [&]() {
-        if (!effort) return;
+    Code half = body, best;
+    bool texel_half = false;
+    auto finished = [&](const Code& c, bool texel) {
+        if (!best.empty() && c.size() >= best.size()) return;
+        best = c;
+        texel_half = texel;
+    };
+    auto search = [&](Code raw, bool texel) { // raw: in front of the scheduler
         if (fragment) usse::guide_helpers(raw);
         usse::fold_unpacks(raw);
         usse::join_tests(raw);
         if (options.half && fragment) usse::join_alpha(raw, value);
-        std::vector<usse::Instruction> plain = raw;
-        if (options.half) usse::through_internal(plain);
-        usse::arrange(plain, effort);
-        usse::join_copies(plain);
-        usse::finish(plain);
-        if (plain.size() < body.size()) body = plain;
+        auto ordered = [&](Code c) {
+            if (options.half) usse::through_internal(c);
+            usse::arrange(c, effort);
+            usse::join_copies(c);
+            usse::finish(c);
+            finished(c, texel);
+        };
+        ordered(raw);
         // What shortens the chains may stand in the way of joining instructions.
         usse::shorten_transforms(raw);
-        if (options.half) usse::through_internal(raw);
-        usse::arrange(raw, effort);
-        usse::join_copies(raw);
-        usse::finish(raw);
-        if (raw.size() < body.size()) body = raw;
+        ordered(raw);
     };
-    complete(body);
+    std::vector<std::tuple<size_t, Code, bool>> versions; // steps without the search
+    auto consider = [&](const Code& raw, bool texel) {
+        Code c = raw;
+        complete(c);
+        finished(c, texel);
+        versions.push_back({c.size(), raw, texel});
+    };
+    auto version = [&](const Code& raw) {
+        consider(raw, false);
+        Code direct = raw;
+        bool texel = false;
+        if (options.optimize && options.wide && options.half && fragment && usse::output_steps(direct, last_texture, texel)) consider(direct, texel);
+    };
+    version(body);
     complete(constant_body);
     if (options.optimize && options.wide) {
-        usse::widen(wide);
-        const std::vector<usse::Instruction> before = wide;
-        complete(wide);
-        if (wide.size() < body.size()) { body = wide; raw = before; }
-        if (std::count_if(early.begin(), early.end(), [](const usse::Instruction& i) { return i.op == Opcode::Sample; }) > 1 && usse::early_textures(early, 100)) {
-            usse::widen(early);
-            const std::vector<usse::Instruction> before_early = early;
-            complete(early);
-            if (early.size() < body.size()) { body = early; raw = before_early; }
+        // The length behind the scheduler, which joins two instructions where it can
+        auto steps = [](const Code& piece) {
+            Code c = piece;
+            usse::square_inside(c);
+            usse::schedule(c);
+            usse::pair_up(c);
+            return c.size();
+        };
+        Code early = body;
+        const bool textures = std::count_if(early.begin(), early.end(), [](const usse::Instruction& i) { return i.op == Opcode::Sample; }) > 1 && usse::early_textures(early, 100);
+        std::vector<Code> orders{body};
+        if (textures) orders.push_back(early);
+        Code late = body;
+        if (usse::late_textures(late)) orders.push_back(late);
+        for (const Code& from : orders) {
+            Code wide = from;
+            usse::widen(wide);
+            version(wide);
+            if (!effort) continue;
+            wide = from;
+            usse::widen(wide, steps);
+            version(wide);
         }
     }
-    bool texel_half = false;
-    if (options.optimize && options.wide && options.half && fragment) {
-        std::vector<usse::Instruction> direct = raw;
-        bool texel = false;
-        if (usse::output_steps(direct, last_texture, texel)) {
-            const std::vector<usse::Instruction> before = direct;
-            complete(direct);
-            if (direct.size() < body.size()) { body = direct; raw = before; texel_half = texel; }
-        }
+    if (effort) {
+        const size_t shortest = best.size();
+        for (const auto& [length, raw, texel] : versions) if (length < shortest + 4) search(raw, texel);
     }
-    search();
+    body = best;
     if (options.optimize && options.half && fragment && out.phases == 1) {
         auto constant = [&](float v) { const uint32_t h = half_bits(v); return e.literal(h | h << 16); };
         bool early_half = false;

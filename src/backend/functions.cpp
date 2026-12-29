@@ -279,7 +279,10 @@ void Generator::small_function(const Instruction& i, const std::vector<int>& lan
     case GLSLstd450UClamp: integers(integers(x, a(1), false, false, nullptr), a(2), false, true, &d); break;
     case GLSLstd450SClamp: integers(integers(x, a(1), true, false, nullptr), a(2), true, true, &d); break;
     case GLSLstd450FMix: { const Vec y = a(1), s = a(2); e.mad(e.sub(y, x), s, x, &d); break; }
-    case GLSLstd450Step: e.select(Test::Le, e.sub(x, a(1)), num(1), num(0), &d); break;
+    case GLSLstd450Step:
+        // The smallest number above 0 as the edge: the test is y <= 0.
+        if (std::all_of(x.begin(), x.end(), [](const Src& s) { return s.constant && s.plain() && s.bits == 1; })) { e.select(Test::Le, a(1), num(0), num(1), &d); break; }
+        e.select(Test::Le, e.sub(x, a(1)), num(1), num(0), &d); break;
     case GLSLstd450SmoothStep: {
         const Vec y = a(1), z = a(2);
         Vec t = e.mul(e.sub(z, x), rcp(e.sub(y, x)));

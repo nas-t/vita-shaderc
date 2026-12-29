@@ -297,14 +297,16 @@ bool encode_dual(const Instruction& a, const Instruction& b, uint64_t& word, int
 void pair_up(std::vector<Instruction>& c) {
     auto meet = [](const std::vector<int>& a, const std::vector<int>& b) { return std::find_first_of(a.begin(), a.end(), b.begin(), b.end()) != a.end(); };
     auto apart = [&](const Effects& a, const Effects& b) { return !meet(a.writes, b.reads) && !meet(a.reads, b.writes) && !meet(a.writes, b.writes); };
+    std::vector<Effects> all;
+    for (const Instruction& i : c) all.push_back(effects(i));
     for (size_t k = 0; k + 1 < c.size(); ++k) {
         if (forms(c[k]).empty()) continue;
-        const Effects a = effects(c[k]);
+        const Effects a = all[k];
         // Are these words of internal registers free behind position `at`?
         auto dead = [&](int words, size_t at, size_t without) {
             for (size_t p = at; p < c.size() && words; ++p) {
                 if (p == without) continue;
-                const Effects e = effects(c[p]);
+                const Effects& e = all[p];
                 for (int u : e.reads) if (u >= 1024 && u < 1036 && (words >> (u - 1024) & 1)) return false;
                 for (int u : e.writes) if (u >= 1024 && u < 1036) words &= ~(1 << (u - 1024));
                 if (ends_block(c[p].op)) break;
@@ -313,10 +315,10 @@ void pair_up(std::vector<Instruction>& c) {
         };
         bool earlier = true, later = true; // the second one can move to the first, or the first to the second
         for (size_t j = k + 1; j < c.size() && j < k + 16 && !ends_block(c[j].op); ++j) {
-            const Effects b = effects(c[j]);
+            const Effects b = all[j];
             if (meet(a.writes, b.writes)) break;
             earlier = true;
-            for (size_t p = k + 1; p < j && earlier; ++p) earlier = apart(effects(c[p]), b);
+            for (size_t p = k + 1; p < j && earlier; ++p) earlier = apart(all[p], b);
             const bool independent = !meet(a.writes, b.reads);
             uint64_t word = 0;
             int extra = 0;
@@ -327,8 +329,12 @@ void pair_up(std::vector<Instruction>& c) {
                     both.op = Opcode::Dual;
                     both.helpers = c[k].helpers || c[j].helpers;
                     both.both = {c[k], c[j]};
-                    if (up) { c[k] = both; c.erase(c.begin() + long(j)); }
-                    else { c[j] = both; c.erase(c.begin() + long(k)); --k; }
+                    const size_t stays = up ? k : j, goes = up ? j : k;
+                    c[stays] = both;
+                    all[stays] = effects(both);
+                    c.erase(c.begin() + long(goes));
+                    all.erase(all.begin() + long(goes));
+                    if (!up) --k;
                     break;
                 }
             }

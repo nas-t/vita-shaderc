@@ -903,6 +903,43 @@ int share_places(std::vector<Instruction>& c, int primary) {
     return wanted;
 }
 
+bool late_textures(std::vector<Instruction>& c) {
+    int fresh = 0;
+    for (const Instruction& i : c)
+        for (const Reg& r : {i.d, i.s[0].r, i.s[1].r, i.s[2].r}) if (r.bank == Bank::Temp && r.valid()) fresh = std::max(fresh, (r.n & ~1) + (is_memory(i.op) ? 16 : 4));
+    std::vector<Effects> all;
+    for (const Instruction& i : c) all.push_back(effects(i));
+    const std::vector<Live> behind = liveness(c, all);
+    auto meet = [](const std::vector<int>& a, const std::vector<int>& b) { return std::find_first_of(a.begin(), a.end(), b.begin(), b.end()) != a.end(); };
+    bool changed = false;
+    std::vector<Instruction> result;
+    for (size_t first = 0; first < c.size();) {
+        if (ends_block(c[first].op)) { result.push_back(c[first++]); continue; }
+        size_t last = first;
+        while (last < c.size() && !ends_block(c[last].op)) ++last;
+        std::vector<Instruction> r(c.begin() + long(first), c.begin() + long(last));
+        first = last;
+        if (std::any_of(r.begin(), r.end(), [](const Instruction& i) { return i.op == Opcode::Sample; })) {
+            std::vector<int> live_behind;
+            for (int u = 0; u < 1024; ++u) if (behind[last - 1].test(size_t(u))) live_behind.push_back(u);
+            r = rename_values(r, live_behind, fresh);
+            for (size_t k = r.size(); k-- > 0;) {
+                if (r[k].op != Opcode::Sample) continue;
+                const Effects a = effects(r[k]);
+                for (size_t q = k; q + 1 < r.size() && !is_memory(r[q + 1].op); ++q) {
+                    const Effects b = effects(r[q + 1]);
+                    if (meet(a.writes, b.reads) || meet(a.reads, b.writes) || meet(a.writes, b.writes)) break;
+                    std::swap(r[q], r[q + 1]);
+                    changed = true;
+                }
+            }
+        }
+        result.insert(result.end(), r.begin(), r.end());
+    }
+    if (changed) c = std::move(result);
+    return changed;
+}
+
 bool early_textures(std::vector<Instruction>& c, int most_registers) {
     int fresh = 0;
     for (const Instruction& i : c)
@@ -998,7 +1035,7 @@ bool early_textures(std::vector<Instruction>& c, int most_registers) {
     return changed;
 }
 
-void widen(std::vector<Instruction>& c) {
+void widen(std::vector<Instruction>& c, const std::function<size_t(const std::vector<Instruction>&)>& steps) {
     std::vector<Effects> e;
     for (const Instruction& i : c) e.push_back(effects(i));
     const std::vector<Live> behind = liveness(c, e);
@@ -1016,7 +1053,26 @@ void widen(std::vector<Instruction>& c) {
         const std::vector<Instruction> renamed = rename_values(best, live_behind, fresh);
         const std::vector<Instruction> orders[6] = {best, gather_alike(best, 0, best.size()), gather_alike(renamed, 0, renamed.size()),
                                                     best, gather_alike(best, 0, best.size(), true), gather_alike(renamed, 0, renamed.size(), true)};
-        size_t shortest = cost(best);
+        size_t length = 0; // of the shortest version, before the scheduler
+        std::set<size_t> seen; // versions that were rated already
+        auto rated = [&](const std::vector<Instruction>& x) {
+            if (!steps) return cost(x);
+            size_t h = x.size();
+            auto add = [&](int v) { h = h * 1099511628211u + size_t(v) + 7; };
+            for (const Instruction& i : x) {
+                add(int(i.op) | i.mask << 8 | i.wide << 16);
+                add(i.d.n * 16 + int(i.d.bank));
+                for (const Operand& o : i.s) {
+                    add(o.r.n * 16 + int(o.r.bank));
+                    add(o.pick[0] | o.pick[1] << 3 | o.pick[2] << 6 | o.pick[3] << 9 | int(o.lanes) << 12 | o.neg << 14 | o.abs << 15);
+                }
+                add(i.sel[0] | i.sel[1] << 3 | i.sel[2] << 6 | i.sel[3] << 9);
+            }
+            if (!seen.insert(h).second || (length && x.size() > length + 8)) return size_t(1) << 41;
+            if (!length || x.size() < length) length = x.size();
+            return 4096 * steps(x) + cost(x);
+        };
+        size_t shortest = rated(best);
         for (const std::vector<Instruction>& order : orders) {
             std::vector<Item> items;
             if (!split(order, 0, order.size(), items, &order >= orders + 3) || items.empty()) continue;
@@ -1039,10 +1095,12 @@ void widen(std::vector<Instruction>& c) {
             auto attempt = [&]() {
                 bool better = false;
                 for (bool flips : {false, true}) {
-                    Machine m{order, items, readers, current, {}, {}, 0, false, flips};
+                    Machine m{order, items, readers, steps ? size_t(1) << 40 : current, {}, {}, 0, false, flips};
                     m.run();
-                    if (m.failed || cost(m.out) >= current) continue;
-                    current = cost(m.out);
+                    if (m.failed) continue;
+                    const size_t now = rated(m.out);
+                    if (now >= current) continue;
+                    current = now;
                     better = true;
                     if (current < shortest) { shortest = current; best = m.out; }
                 }
@@ -1050,7 +1108,7 @@ void widen(std::vector<Instruction>& c) {
             };
             if (!groups.empty()) attempt();
             // Leaves out what does not pay. Very long pieces get one round.
-            size_t tries = 400;
+            size_t tries = 400, pairs = 400;
             for (bool again = groups.size() > 0; again;) {
                 again = false;
                 for (size_t g : groups) {
@@ -1074,6 +1132,17 @@ void widen(std::vector<Instruction>& c) {
                     if (attempt()) again = true;
                     else for (size_t g : front) items[g].narrow = true;
                 }
+                if (!steps || again) continue;
+                // Two at a time: a result may move out of the internal registers for another one.
+                std::vector<size_t> sorted = groups;
+                std::sort(sorted.begin(), sorted.end());
+                for (size_t n = 0; n < sorted.size() && !again; ++n)
+                    for (size_t q = n + 1; q < sorted.size() && q < n + 8 && pairs && !again; ++q) {
+                        --pairs;
+                        for (size_t g : {sorted[n], sorted[q]}) items[g].narrow = !items[g].narrow;
+                        if (attempt()) again = true;
+                        else for (size_t g : {sorted[n], sorted[q]}) items[g].narrow = !items[g].narrow;
+                    }
             }
         }
         result.insert(result.end(), best.begin(), best.end());

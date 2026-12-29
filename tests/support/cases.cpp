@@ -401,6 +401,12 @@ layout(std140, binding = 0) uniform Bones { mat4 bones[4]; vec4 color[4]; };
     fragment("exchanged whole numbers", "int x = i.x, y = i.w; uint p = k.x + 0x7fc00000u, q = k.w + 0xff800001u; for (int j = 0; j < i.z * i.z + 3; j++) { int t = x + j; x = y; y = t; uint r = p; p = q; q = r + 1u; } "
              "o = vec4(x, y, p & 0xffffu, q >> 16) / 256.0;");
     fragment("whole numbers in two pairs", "ivec2 x = ivec2(i.y, i.w), y = ivec2(k.z, i.x); if (a.x > 0.0) { x = ivec2(i.w, k.x); y = x.yx; } o = vec4(x, y) / 16.0;");
+    fragment("whole powers", "float x = abs(a.x) + 0.2; vec3 v = abs(b.xyz) + 0.3; o = vec4(pow(v, vec3(5.0)) + pow(v.zxy, vec3(4.0)), pow(x, 2.0) + pow(x, 3.0) + pow(x, 7.0) + pow(x, 1.0) + pow(x, 0.0)) / 8.0;", 5e-3f);
+    fragment("refraction and reflection share a product", "vec3 n = normalize(a.xyz + vec3(0.0, 0.0, 2.0)), v = normalize(b.xyz - vec3(0.0, 0.0, 1.5)); vec3 r = refract(v, n, u.x), q = reflect(v, n), t = refract(-v, -n, 1.4); o = vec4(r.xy * u.y + q.xy, t.xz) * 0.25 + 0.5;", 5e-3f);
+    fragment("refraction with one sign", "vec3 n = normalize(a.xyz + vec3(0.0, 0.0, 2.0)), v = normalize(b.xyz + vec3(0.0, 0.0, 1.5)); o = vec4(refract(-v, n, u.x).xy, refract(v, -n, 0.7).xy) + dot(n, v) * 0.1;", 5e-3f);
+    fragment("refraction of one more or less than all", "vec2 d = normalize(vec2(b.x, -0.3)); o = vec4(refract(d, vec2(0.0, 1.0), 1.5), refract(vec2(0.6, -0.8), vec2(0.0, 1.0), a.x + 1.0));", 1e-2f);
+    fragment("smallest number as an edge", "o = vec4(step(1e-45, a.x), step(1e-45, a.x * 0.0), step(vec2(1e-45), a.yz));");
+    fragment("arithmetic between textures", "vec3 n = normalize(a.xyz + 0.1); vec4 c = texture(tex, uv + n.xy * 0.1); vec3 q = reflect(b.xyz, n); vec4 d = texture(tex, q.xy * 0.5 + 0.5); float s = pow(clamp(dot(q, u.xyz), 0.0, 1.0), 2.5); o = mix(c * u, d, 1.0 - n.z) + s;", 1e-2f);
     fragment("choice of vectors", "o = mix(a, b, lessThan(a, b)) + mix(u, w, greaterThan(a, vec4(0.0)));");
     // Between 16 and 32 bits, and colours with sums of uniforms
     const std::string medium = "#version 450\nprecision mediump float;\nlayout(location = 0) in highp vec4 a;\nlayout(location = 1) in highp vec4 b;\nlayout(location = 2) in highp vec2 uv;\nlayout(location = 0) out vec4 o;\n"

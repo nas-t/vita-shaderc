@@ -5,6 +5,7 @@
 #include "vita_shaderc/spirv/algebra.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <map>
 #include <set>
 #include <tuple>
@@ -20,7 +21,7 @@ public:
     Algebra(Module& module, Function& function, bool take_out) : m(module), f(function), factors(take_out) {}
     void run() {
         index();
-        for (const Block& b : f.blocks) for (const Instruction& i : b.code) if (i.op == spv::OpDot) ++dots[unsigned_pair(i.ops[0], i.ops[1])]; else if (i.op == spv::OpExtInst && i.ops[0] == m.glsl && i.ops[1] == GLSLstd450Reflect) ++dots[unsigned_pair(i.ops[2], i.ops[3])];
+        for (const Block& b : f.blocks) for (const Instruction& i : b.code) if (i.op == spv::OpDot) ++dots[unsigned_pair(i.ops[0], i.ops[1])]; else if (i.op == spv::OpExtInst && i.ops[0] == m.glsl && (i.ops[1] == GLSLstd450Reflect || i.ops[1] == GLSLstd450Refract)) ++dots[unsigned_pair(i.ops[2], i.ops[3])];
         each([&](const Instruction& i) { choice(i); });
         drop_unused();
         each([&](const Instruction& i) { test(i); });
@@ -206,6 +207,16 @@ private:
         const auto c = m.constants.find(id);
         return c != m.constants.end() && c->second.op == spv::OpConstant ? int64_t(c->second.ops[0] & 0x7fffffffu) : -1;
     }
+    // The value of a constant whole number up to 64, the same in all lanes, or -1
+    int whole(Id id) const {
+        const auto c = m.constants.find(id);
+        if (c == m.constants.end()) return -1;
+        if (c->second.op == spv::OpConstantComposite) return std::all_of(c->second.ops.begin(), c->second.ops.end(), [&](Id x) { return x == c->second.ops[0]; }) ? whole(c->second.ops[0]) : -1;
+        if (c->second.op != spv::OpConstant || m.type(c->second.type).kind != Type::Float) return -1;
+        float v;
+        std::memcpy(&v, &c->second.ops[0], 4);
+        return v >= 0 && v <= 64 && v == float(int(v)) ? int(v) : -1;
+    }
     void drop_unused() {
         for (bool again = true; again;) {
             again = false;
@@ -238,6 +249,20 @@ private:
             emit(minus ? spv::OpFAdd : spv::OpFSub, i.type, minus ? std::vector<uint32_t>{v, a} : std::vector<uint32_t>{a, v}, i.id);
             return;
         }
+        if (i.op == spv::OpExtInst && i.ops[0] == m.glsl && i.ops[1] == GLSLstd450Refract && !precise(i.id) && m.type(i.type).kind == Type::Vector) {
+            // k = 1 - eta * eta * (1 - p * p); eta * v - (eta * p + sqrt(k)) * n, or 0 unless k is above 0
+            const Id v = i.ops[2], n = i.ops[3], eta = i.ops[4], number = m.type(i.type).element;
+            // dot() leaves the signs out.
+            const Instruction *a = definition(v), *b = definition(n);
+            const bool minus = (a && a->op == spv::OpFNegate) != (b && b->op == spv::OpFNegate);
+            const Id p = dot(n, v), square = emit(spv::OpFMul, number, {eta, eta});
+            const Id k = emit(spv::OpFAdd, number, {emit(spv::OpFMul, number, {emit(spv::OpFMul, number, {p, p}), square}), emit(spv::OpFSub, number, {one(number), square})});
+            const Id root = emit(spv::OpFDiv, number, {one(number), emit(spv::OpExtInst, number, {m.glsl, uint32_t(GLSLstd450InverseSqrt), emit(spv::OpExtInst, number, {m.glsl, uint32_t(GLSLstd450FAbs), k})})});
+            const Id t = minus ? emit(spv::OpFSub, number, {root, emit(spv::OpFMul, number, {eta, p})}) : emit(spv::OpFAdd, number, {emit(spv::OpFMul, number, {eta, p}), root});
+            const Id r = emit(spv::OpFSub, i.type, {emit(spv::OpVectorTimesScalar, i.type, {v, eta}), emit(spv::OpVectorTimesScalar, i.type, {n, t})});
+            emit(spv::OpVectorTimesScalar, i.type, {r, emit(spv::OpExtInst, number, {m.glsl, uint32_t(GLSLstd450Step), this->number(number, 1), k})}, i.id);
+            return;
+        }
         if (i.op == spv::OpFDiv && !precise(i.id)) {
             // a / sqrt(x) needs one step less with the reciprocal root.
             const Instruction* d = definition(i.ops[1]);
@@ -258,6 +283,22 @@ private:
             }
         }
         const uint32_t k = i.op == spv::OpExtInst && i.ops[0] == m.glsl ? i.ops[1] : 0;
+        if (k == GLSLstd450Pow && !precise(i.id)) {
+            // Small whole exponents: products, which also take several lanes at once
+            const int n = whole(i.ops[3]), lanes = m.type(i.type).kind == Type::Vector ? m.type(i.type).count : 1;
+            int steps = -2;
+            for (int b = n; b > 0; b >>= 1) steps += 1 + (b & 1);
+            if (n >= 2 && steps < (lanes > 1 ? 2 * lanes + 1 : 3)) {
+                Id square = i.ops[2], r = 0;
+                if (n & 1) square = emit(spv::OpExtInst, i.type, {m.glsl, uint32_t(GLSLstd450FAbs), square});
+                for (int b = n;;) {
+                    if (b & 1) r = r ? emit(spv::OpFMul, i.type, {r, square}, b == 1 ? i.id : 0) : square;
+                    if (!(b >>= 1)) break;
+                    square = emit(spv::OpFMul, i.type, {square, square}, b == 1 && !r ? i.id : 0);
+                }
+                return;
+            }
+        }
         if (k == GLSLstd450FMix && !precise(i.id) && is_steady(i.ops[2]) && !is_steady(i.id)) {
             // a + t * (b - a), where a can join others that are the same for all pixels
             const Id d = emit(spv::OpFSub, i.type, {i.ops[3], i.ops[2]});

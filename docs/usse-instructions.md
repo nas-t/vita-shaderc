@@ -69,9 +69,10 @@ All others have 32 bits. Most float instructions work on pairs that start at an 
 - **Numbers as lanes:** the first operand of Mul, Add, Frc, Min and Max can take 0, 1, 2 or 0.5 in place of each word
   (4 to 7 in its field).
   The second operand of all but Mad has only x, y, z and the number 1 (15 in its field).
-- **Time:** nearly every instruction takes one step, also with four lanes, and also Rcp, Rsq, Log and Exp. Instructions
-  with two or three operands from outside of the internal registers can take up to half a step more, mostly if one of
-  them is a secondary attribute. `nop` costs next to nothing. A texel with 32-bit numbers costs more than one with
+- **Time:** nearly every instruction takes one step, also with four lanes, and also Rcp, Rsq, Log and Exp. Operands of
+  all kinds of registers are equally fast. Only secondary attributes together with other registers, or two different ones
+  in an instruction with two operands, can take 0.1 to 0.25 steps more; it depends on the numbers of the registers.
+  `nop` costs next to nothing. A texel with 32-bit numbers costs more than one with
   16-bit numbers: nine for each pixel took 48 ms and 37 ms in the same program. Another number
   of temporaries changed the time of one program by up to a tenth, without a clear rule.
 - **Quads:** an implicit texture read in a branch that not all four pixels take hangs the GPU.

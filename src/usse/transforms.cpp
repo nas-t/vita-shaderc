@@ -1,7 +1,9 @@
 // Shorter chains of dot products, as matrices need them:
 // - a point (x, y, z, 1) takes its 1 from the instruction, not from a register,
 // - numbers that the next product needs in an internal register are calculated there,
-// - a result that is an output and an operand as well lies in the output only.
+// - a result that is an output and an operand as well lies in the output only,
+// - the square of a vector reads it from the internal register only, so that the
+//   instruction has its other operand free for a second operation.
 // Also the alpha of an opaque colour, which the last step of the colour can write.
 #include <algorithm>
 #include <cstring>
@@ -518,8 +520,39 @@ void join_copies(std::vector<Instruction>& c) {
     }
 }
 
+namespace {
+
+// Both operands of a dot product are the same words, one of them through a load.
+void squares(Code& x) {
+    bool changed = false;
+    for (size_t k = 0; k < x.c.size(); ++k) {
+        Instruction& i = x.c[k];
+        if (i.op != Opcode::Dot || i.one || i.predicate || i.s[0].neg || i.s[0].abs || i.s[0].r.bank == Bank::Internal || i.s[1].r.bank != Bank::Internal) continue;
+        bool same = true;
+        for (int l = 0; l < i.dims && same; ++l) {
+            const int m = x.writer(k, unit(i.s[1].r, l));
+            const Reg& a = i.s[0].r;
+            same = m >= 0 && is_load(x.c[size_t(m)]) && source(x.c[size_t(m)], l) == Reg{a.bank, (a.n & ~1) + i.sel[l]};
+            for (size_t q = size_t(std::max(m, 0)); q < k && same; ++q) same = !touches(x.e[q].writes, unit(source(x.c[size_t(m)], l)));
+        }
+        if (!same) continue;
+        i.s[0] = i.s[1];
+        for (int l = 0; l < 4; ++l) i.sel[l] = uint8_t(l);
+        changed = true;
+    }
+    if (changed) x.look();
+}
+
+} // namespace
+
+void square_inside(std::vector<Instruction>& c) {
+    Code x(c);
+    squares(x);
+}
+
 void shorten_transforms(std::vector<Instruction>& c) {
     Code x(c);
+    squares(x);
     while (outputs(x)) {}
     ones(x);
     while (direct(x) || repeated(x)) {}
