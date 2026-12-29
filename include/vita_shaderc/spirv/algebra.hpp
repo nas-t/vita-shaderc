@@ -12,6 +12,17 @@ bool simplify_algebra(Module&, bool factors);
 // a && b and a || b without a branch, if b only compares. Before analyze_control_flow().
 void join_conditions(Module&);
 
+// Marks sums of texels, whose factors are constants of at most 1, and choices between
+// them as mediump, and texels that only lead there. Each step then adds at most
+// 1/4096 of the largest texel. Returns whether anything is new.
+bool relax_filters(Module&);
+
+// The least and the largest of four or more numbers: two pairs at a time.
+void join_extremes(Module&);
+
+// Sines and cosines that do not need each other are calculated in one vector.
+void join_waves(Module&);
+
 // Where rgb and alpha take the same step with values that lie together, one step does both.
 bool join_alpha(Module&);
 

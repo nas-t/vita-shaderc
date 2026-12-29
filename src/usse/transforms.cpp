@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstring>
 #include <functional>
+#include <set>
 
 #include "vita_shaderc/usse/encoder.hpp"
 #include "vita_shaderc/usse/peephole.hpp"
@@ -544,6 +545,72 @@ void squares(Code& x) {
 }
 
 } // namespace
+
+// dot(unpacked numbers, loaded words): the internal register can take the 16-bit
+// numbers as they are, and the words come from their usual place.
+void half_dots(std::vector<Instruction>& c) {
+    Code x(c);
+    for (size_t k = 0; k < c.size(); ++k) {
+        const Instruction dot = c[k];
+        if (dot.op != Opcode::Dot || dot.one || dot.predicate || dot.s[0].abs || dot.s[0].r.bank == Bank::Internal || dot.s[1].r.bank != Bank::Internal) continue;
+        Reg words, texel; // pairs
+        std::set<int> old;
+        int low = 1 << 20;
+        bool ok = true;
+        auto unchanged = [&](size_t from, int u) { for (size_t q = from + 1; q < k; ++q) if (touches(x.e[q].writes, u)) return false; return true; };
+        Reg source_of[4];
+        for (int l = 0; l < dot.dims && ok; ++l) {
+            const int m = x.writer(k, unit(dot.s[1].r, l)), w = x.writer(k, unit({dot.s[0].r.bank, (dot.s[0].r.n & ~1) + dot.sel[l]}));
+            ok = m >= 0 && w >= 0 && is_load(c[size_t(m)]) && c[size_t(w)].op == Opcode::Unpack && c[size_t(w)].part == Part::F16 && !c[size_t(w)].predicate && c[size_t(w)].s[0].r.bank != Bank::Internal;
+            if (!ok) break;
+            source_of[l] = source(c[size_t(m)], l);
+            ok = source_of[l].bank != Bank::Constant && source_of[l].bank != Bank::Internal && unchanged(size_t(m), unit(source_of[l])) && (!l || source_of[l].bank == source_of[0].bank);
+            low = std::min(low, source_of[l].n & ~1);
+            const Instruction& p = c[size_t(w)];
+            const int second = p.mask == 3 ? (dot.s[0].r.n & ~1) + dot.sel[l] - p.d.n : p.imm;
+            const Reg from = p.s[0].r, pair{from.bank, from.n & ~1};
+            ok = ok && (from.n & 1) * 2 + second == l && (!texel.valid() || texel == pair) && unchanged(size_t(w), unit(from));
+            texel = pair;
+            old.insert({m, w});
+        }
+        for (int l = 0; l < dot.dims && ok; ++l) ok = source_of[l].n - low < 4;
+        if (!ok) continue;
+        int n = -1;
+        for (int r = 0; r < 3 && n < 0; ++r) {
+            bool free = r == dot.s[1].r.n || k > 0;
+            for (int l = 0; l < 4; ++l) free = free && !(r == dot.s[1].r.n ? x.behind[k] : x.behind[k - 1]).test(size_t(1024 + 4 * r + l));
+            if (free) n = r;
+        }
+        if (n < 0) continue;
+        std::vector<Instruction> r = c;
+        r[k].s[0].r = {source_of[0].bank, low};
+        for (int l = 0; l < 4; ++l) r[k].sel[l] = l < dot.dims ? uint8_t(source_of[l].n - low) : 0;
+        r[k].s[1].r = {Bank::Internal, n};
+        Instruction load;
+        load.op = Opcode::LoadInternal;
+        load.half = true;
+        load.mask = uint8_t((1 << dot.dims) - 1);
+        load.d = {Bank::Internal, n};
+        load.s[0].r = texel;
+        load.helpers = dot.helpers;
+        for (int l = 0; l < 4; ++l) load.sel[l] = uint8_t(l);
+        r.insert(r.begin() + long(k), load);
+        // What only led here goes.
+        size_t gone = 0;
+        for (auto o = old.rbegin(); o != old.rend(); ++o) {
+            std::vector<Effects> e;
+            for (const Instruction& i : r) e.push_back(effects(i));
+            const std::vector<Live> behind = liveness(r, e);
+            if (std::any_of(e[size_t(*o)].writes.begin(), e[size_t(*o)].writes.end(), [&](int u) { return behind[size_t(*o)].test(size_t(u)); })) continue;
+            r.erase(r.begin() + *o);
+            ++gone;
+        }
+        if (gone < 2) continue;
+        c = std::move(r);
+        x.look();
+        k = 0;
+    }
+}
 
 void square_inside(std::vector<Instruction>& c) {
     Code x(c);

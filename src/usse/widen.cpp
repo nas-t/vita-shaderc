@@ -49,6 +49,7 @@ struct Item {
     int sources = 0;
     Units reads, writes, live;   // live: behind it
     bool narrow = false;         // stays as it was. Dot, Scalar: the result goes to its usual register
+    bool apart = false;    // may be two instructions, for two lanes each
 };
 
 bool general(const Reg& r) { return r.bank == Bank::Temp || r.bank == Bank::Primary || r.bank == Bank::Output; }
@@ -435,6 +436,68 @@ struct Machine {
         for (size_t k = 0; k < t.count; ++k) out.push_back(code[t.first + k]);
         written();
     }
+    // Lanes from..to-1 of an operand without a load
+    bool part(const Item& t, const Quad& q, int s, int from, int to, Operand& o) const {
+        int pick[4] = {-1, -1, -1, -1};
+        o = {};
+        o.neg = q.neg;
+        o.abs = q.abs;
+        bool found = false;
+        for (int n = 0; n < 3 && !found; ++n) {
+            found = true;
+            for (int l = from; l < to && found; ++l) {
+                pick[l] = -1;
+                for (int p = 0; p < 4; ++p) if (ir[n].lane[p].valid() && ir[n].lane[p] == q.lane[l]) pick[l] = p;
+                found = pick[l] >= 0;
+            }
+            if (!found) continue;
+            o.r = {Bank::Internal, n};
+            if (ir[n].minus) o.neg = !q.neg;
+        }
+        if (!found) {
+            o.r = {q.lane[from].bank, q.lane[from].n & ~1};
+            for (int l = from; l < to; ++l) {
+                if (q.lane[l].bank != o.r.bank || (q.lane[l].n & ~1) != o.r.n || stale(q.lane[l])) return false;
+                pick[l] = q.lane[l].n & 1;
+            }
+        }
+        if (!complete_picks(t.like.op, s, pick, to)) return false;
+        for (int l = 0; l < 4; ++l) o.pick[l] = uint8_t(pick[l]);
+        return wide_operand(t.like.op, 1, s, o, to);
+    }
+    // Two instructions that read everything from its usual place, instead of two loads and one
+    bool halves(const Item& t) {
+        if (!t.apart || t.lanes < 3 || t.like.op == Opcode::Frc) return false;
+        for (int swap = 0; swap < 2; ++swap) {
+            Quad q[3] = {t.s[swap], t.s[1 - swap], t.s[2]};
+            if (t.like.op == Opcode::Mul && q[1].neg) { q[0].neg = !q[0].neg; q[1].neg = false; }
+            if (t.like.op == Opcode::Mad && q[0].neg) { q[1].neg = !q[1].neg; q[0].neg = false; }
+            Instruction i[2] = {fresh(t.like.op), fresh(t.like.op)};
+            bool ok = true;
+            int keep = 0;
+            for (int h = 0; h < 2; ++h) {
+                i[h].wide = 1;
+                i[h].mask = uint8_t(h ? (1 << t.lanes) - 4 : 3);
+                for (int s = 0; s < t.sources && ok; ++s) {
+                    ok = part(t, q[s], s, 2 * h, h ? t.lanes : 2, i[h].s[s]);
+                    if (ok && i[h].s[s].r.bank == Bank::Internal) keep |= 1 << i[h].s[s].r.n;
+                }
+                // Not with two different secondary attributes. Measured with whole programs: one took 3 % longer that way,
+                // another one 3 % less, a third one the same. The reason is not known.
+                std::set<int> uniforms;
+                for (int s = 0; s < t.sources && ok; ++s) if (i[h].s[s].r.bank == Bank::Secondary) uniforms.insert(i[h].s[s].r.n);
+                ok = ok && uniforms.size() < 2;
+            }
+            if (!ok || keep == 7) continue;
+            const int n = take(keep, false);
+            for (Instruction& x : i) { x.d = {Bank::Internal, n}; out.push_back(x); }
+            written();
+            ir[n] = {};
+            for (int l = 0; l < t.lanes; ++l) { ir[n].lane[l] = t.d[l]; ir[n].dirty[l] = true; }
+            return true;
+        }
+        return false;
+    }
     void wide(const Item& t) {
         Instruction best;
         bool best_minus = false;
@@ -465,6 +528,7 @@ struct Machine {
             best_minus = minus;
             for (int s = 0; s < 3; ++s) { best_ready[s] = ready[s]; best_q[s] = q[s]; }
         }
+        if (best_cost > 1 && halves(t)) return;
         if (best_cost == 1 << 20) { single(t); return; }
         int keep = 0;
         for (int s = 0; s < t.sources; ++s) if (best_ready[s] && best.s[s].r.bank == Bank::Internal) keep |= 1 << best.s[s].r.n;
@@ -1131,6 +1195,15 @@ void widen(std::vector<Instruction>& c, const std::function<size_t(const std::ve
                     for (size_t g : front) items[g].narrow = false;
                     if (attempt()) again = true;
                     else for (size_t g : front) items[g].narrow = true;
+                }
+                if (again) continue;
+                for (size_t n = 0; n < large; ++n) {
+                    Item& t = items[groups[n]];
+                    if (t.kind != Item::Wide || t.narrow || t.lanes < 3 || !tries) continue;
+                    --tries;
+                    t.apart = !t.apart;
+                    if (attempt()) again = true;
+                    else t.apart = !t.apart;
                 }
                 if (!steps || again) continue;
                 // Two at a time: a result may move out of the internal registers for another one.

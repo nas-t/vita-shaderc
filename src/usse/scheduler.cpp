@@ -84,7 +84,8 @@ void forbid_switches(std::vector<Instruction>& c) {
         if (busy[k + 1]) {
             if (!r.empty() && can_forbid_switch(r.back().op)) r.back().no_switch = true;
             else {
-                r.push_back(simple(Opcode::Nop, c[k]));
+                // A nop directly behind an access to memory has not been measured, a wait has.
+                r.push_back(simple(!r.empty() && is_memory(r.back().op) ? Opcode::Wait : Opcode::Nop, c[k]));
                 r.back().no_switch = true;
             }
         }

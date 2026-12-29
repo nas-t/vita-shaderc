@@ -1066,7 +1066,12 @@ struct Runner {
                     }
                     const Opnd& s = take ? i.s1 : i.s2;
                     const int off = take ? o1 : o2;
-                    if (is_float(i.d.fmt)) f[c] = getf(m, s, c, off);
+                    if (is_float(i.d.fmt)) {
+                        const bool before = unset;
+                        f[c] = getf(m, s, c, off);
+                        // A copy of a whole word takes a half without a value along. Using it is the mistake.
+                        if (i.op == Op::Mov && i.d.fmt == Fmt::F16 && i.d.bank != Bank::Internal && unset && !before) { unset = false; f[c] = as_float(0x7fc0dead); }
+                    }
                     else { Opnd t = s; t.fmt = Fmt::U32; u[c] = raw(m, t, c, off); }
                 }
                 if (!is_float(i.d.fmt)) {

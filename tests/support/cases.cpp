@@ -407,6 +407,13 @@ layout(std140, binding = 0) uniform Bones { mat4 bones[4]; vec4 color[4]; };
     fragment("refraction of one more or less than all", "vec2 d = normalize(vec2(b.x, -0.3)); o = vec4(refract(d, vec2(0.0, 1.0), 1.5), refract(vec2(0.6, -0.8), vec2(0.0, 1.0), a.x + 1.0));", 1e-2f);
     fragment("smallest number as an edge", "o = vec4(step(1e-45, a.x), step(1e-45, a.x * 0.0), step(vec2(1e-45), a.yz));");
     fragment("arithmetic between textures", "vec3 n = normalize(a.xyz + 0.1); vec4 c = texture(tex, uv + n.xy * 0.1); vec3 q = reflect(b.xyz, n); vec4 d = texture(tex, q.xy * 0.5 + 0.5); float s = pow(clamp(dot(q, u.xyz), 0.0, 1.0), 2.5); o = mix(c * u, d, 1.0 - n.z) + s;", 1e-2f);
+    fragment("sine and cosine of an angle", "float g = a.x * u.y; o = vec4(b.x * cos(g) - b.y * sin(g), b.x * sin(g) + b.y * cos(g), sin(a.z * 6.0), cos(sin(b.z)));", 5e-3f);
+    fragment("sines of vectors", "o = vec4(sin(a.xyz), 0.0) + cos(b) * 0.5; o.x += sin(o.y); if (b.x > 0.0) o.w = sin(a.w) * cos(a.y + 1.0);", 5e-3f);
+    fragment("sines in a loop", "float s = 0.0, c = a.x; for (int n = 0; n < 4; ++n) { s += cos(c * 2.0) * 0.3; c = sin(c + b.x) + s * 0.1; } o = vec4(s, c, sin(s), cos(c));", 1e-2f);
+    fragment("least and largest of many", "float p = dot(a, u), q = dot(b, u), r = dot(a, w), s = a.x * b.y; float l = min(min(p, q), min(r, s)), h = max(max(p, q), max(r, max(s, 0.25))); o = vec4(l, h, min(l, min(a.x, min(a.y, min(b.x, b.z)))), h - l);");
+    fragment("choice of filtered texels", "vec4 c = texture(tex, uv), d = texture(tex, uv + 0.2), e = texture(tex, uv + 0.4); vec3 p = (c.rgb + d.rgb) * 0.5, q = p * 0.5 + (d.rgb + e.rgb) * 0.25; float l = dot(q, vec3(0.299, 0.587, 0.114)); o = vec4((l < u.x || l > u.y) ? p : q, 1.0);", 1e-2f);
+    fragment("choice of filtered texels and others", "vec4 c = texture(tex, uv), d = texture(tex, uv + 0.2); vec4 p = c * 0.25 + d * 0.75, q = (d + c) * 0.5; vec4 r = a.x > b.x ? p : q; o = a.y > 0.0 ? r * 0.5 : q; o.w = r.x + a.z;", 1e-2f);
+    fragment("sum of vectors from registers", "vec4 c = texture(tex, uv), d = texture(tex, uv + a.xy), e = texture(tex, uv + b.xy); vec3 r = c.rgb * u.x + a.xyz; r += d.rgb * u.y; r += e.rgb * w.z; o = vec4(r * w.xyz, 1.0);", 1e-2f);
     fragment("choice of vectors", "o = mix(a, b, lessThan(a, b)) + mix(u, w, greaterThan(a, vec4(0.0)));");
     // Between 16 and 32 bits, and colours with sums of uniforms
     const std::string medium = "#version 450\nprecision mediump float;\nlayout(location = 0) in highp vec4 a;\nlayout(location = 1) in highp vec4 b;\nlayout(location = 2) in highp vec2 uv;\nlayout(location = 0) out vec4 o;\n"

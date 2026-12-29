@@ -138,7 +138,7 @@ void Generator::find_half_values() {
 
 int Generator::last_use(Id id) const {
     int r = position;
-    for (int l = 0; l < 4; ++l) if (use.needed(id, l)) r = std::max(r, use.range(id, l).last);
+    for (int l = 0, n = m.words(m.value_type.at(id)); l < n; ++l) if (use.needed(id, l)) r = std::max(r, use.range(id, l).last);
     return r;
 }
 

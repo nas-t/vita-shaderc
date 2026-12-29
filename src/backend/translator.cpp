@@ -468,11 +468,46 @@ void Generator::find_reciprocals() {
 
 // ---- registers of results ----
 
+// Two numbers that are calculated one after the other and form a vector later
+void Generator::find_partners() {
+    if (!options.optimize || !options.wide || !layout.partners) return;
+    auto fits = [&](const Word& w) {
+        if (w.kind != Word::Value || partners.count(w.id)) return false;
+        const Instruction* d = map.definition(w.id);
+        if (!d || (d->op != spv::OpDot && d->op != spv::OpFAdd && d->op != spv::OpFSub && d->op != spv::OpFMul && d->op != spv::OpFDiv && d->op != spv::OpExtInst)) return false;
+        return m.words(d->type) == 1 && use.needed(*d) && !map.is_alias(*d) && !use.fused(w.id, 0) && !constant_code.count(d) && !relaxed.count(d) && !halves.count(w.id) && !wanted.count({w.id, 0});
+    };
+    for (const spirv::Block& b : f.blocks)
+        for (const Instruction& i : b.code) {
+            if (i.op != spv::OpCompositeConstruct || m.type(i.type).kind != Type::Vector || m.type(m.type(i.type).element).kind != Type::Float) continue;
+            const Words& w = map.of(i.id);
+            for (size_t k = 0; k + 1 < w.size(); k += 2) {
+                if (!fits(w[k]) || !fits(w[k + 1]) || w[k].id == w[k + 1].id || use.block(map.definition(w[k].id)) != use.block(map.definition(w[k + 1].id))) continue;
+                partners[w[k].id] = {w[k + 1].id, 0};
+                partners[w[k + 1].id] = {w[k].id, 1};
+            }
+        }
+}
+
 Regs Generator::allocate(const Instruction& i, const std::vector<int>& lanes) {
     const Type& t = m.type(i.type);
     const int group = t.kind == Type::Vector ? t.count : t.kind == Type::Matrix ? m.type(t.element).count : 4;
     Regs r;
     if (into_phi(i, lanes, r)) return r;
+    if (const auto p = partners.find(i.id); p != partners.end() && !e.secondary && !wanted.count({i.id, 0})) {
+        const auto place = places.find({i.id, 0});
+        if (place != places.end()) return {place->second}; // the partner came first
+        const Regs s = e.scratch(2);
+        e.release_scratch();
+        const auto& [other, word] = p->second;
+        for (int k = 0; k < 2; ++k) {
+            const Id id = k == word ? i.id : other;
+            e.file.reserve(s[size_t(k)].bank, s[size_t(k)].n, 1);
+            e.file.expire_at(s[size_t(k)], use.range(id, 0).last);
+            places[{id, 0}] = s[size_t(k)];
+        }
+        return {s[size_t(word)]};
+    }
     for (size_t k = 0; k < lanes.size();) {
         size_t end = k;
         while (end < lanes.size() && lanes[end] / group == lanes[k] / group) ++end;
@@ -558,6 +593,7 @@ void Generator::run() {
     use.find_ranges(constant_code);
     find_color_in_place();
     plan_relaxed_values();
+    find_partners();
 
     std::set<int> buffers;
     for (const spirv::Block& b : f.blocks)
@@ -725,7 +761,7 @@ void Generator::finish() {
     const std::function<bool(Reg, float&)> value = [&](Reg r, float& v) { return known(r, v); };
     auto complete = [&](std::vector<usse::Instruction>& c) {
         if (&c != &constant_body && fragment) usse::guide_helpers(c);
-        if (options.optimize) { usse::fold_unpacks(c); usse::join_tests(c); }
+        if (options.optimize) { usse::fold_unpacks(c); usse::half_dots(c); usse::join_tests(c); }
         if (&c != &constant_body && options.optimize && options.half && options.wide && fragment) usse::join_alpha(c, value);
         if (&c != &constant_body && options.optimize && options.wide) usse::shorten_transforms(c);
         if (&c != &constant_body && options.optimize && options.half && options.wide) usse::through_internal(c);
@@ -741,13 +777,14 @@ void Generator::finish() {
     Code half = body, best;
     bool texel_half = false;
     auto finished = [&](const Code& c, bool texel) {
-        if (!best.empty() && c.size() >= best.size()) return;
+        if (!best.empty() && std::pair(usse::work(c), c.size()) >= std::pair(usse::work(best), best.size())) return;
         best = c;
         texel_half = texel;
     };
     auto search = [&](Code raw, bool texel) { // raw: in front of the scheduler
         if (fragment) usse::guide_helpers(raw);
         usse::fold_unpacks(raw);
+        usse::half_dots(raw);
         usse::join_tests(raw);
         if (options.half && fragment) usse::join_alpha(raw, value);
         auto ordered = [&](Code c) {
@@ -767,7 +804,7 @@ void Generator::finish() {
         Code c = raw;
         complete(c);
         finished(c, texel);
-        versions.push_back({c.size(), raw, texel});
+        versions.push_back({usse::work(c), raw, texel});
     };
     auto version = [&](const Code& raw) {
         consider(raw, false);
@@ -803,7 +840,7 @@ void Generator::finish() {
         }
     }
     if (effort) {
-        const size_t shortest = best.size();
+        const size_t shortest = usse::work(best);
         for (const auto& [length, raw, texel] : versions) if (length < shortest + 4) search(raw, texel);
     }
     body = best;
@@ -813,8 +850,7 @@ void Generator::finish() {
         if (e.data.base + e.data.used + 8 <= usse::max_secondary && usse::half_sums(half, constant, value, last_texture, early_half)) {
             complete(half);
             // Waiting costs less than reading texels with 32 bits.
-            auto work = [](const std::vector<usse::Instruction>& c) { return std::count_if(c.begin(), c.end(), [](const usse::Instruction& i) { return i.op != Opcode::Wait; }); };
-            if (work(half) <= work(body)) {
+            if (usse::work(half) <= usse::work(body)) {
                 body = half;
                 texel_half = early_half;
             }
@@ -860,7 +896,7 @@ void Generator::finish() {
     out.samplers = e.data.samplers;
 }
 
-gxm::Metadata translate(const Module& m, const Options& o, bool fold, bool* folds) {
+gxm::Metadata translate(const Module& m, const Options& o, bool fold, bool* folds, bool* partners) {
     const std::vector<std::string> bad = spirv::unsupported(m);
     if (!bad.empty()) {
         std::string all;
@@ -877,12 +913,14 @@ gxm::Metadata translate(const Module& m, const Options& o, bool fold, bool* fold
             l.hoist_loads = attempt < 1;
             l.join_loads = attempt < 1;
             l.half_values = attempt < 1;
+            l.partners = attempt < 1 && (!partners || *partners);
             if (attempt == 3) l.early_textures = 0;
             for (int round = 0; round < 12; ++round) {
                 Generator g(m, o, l);
                 try {
                     g.run();
                     if (folds) *folds = g.folds();
+                    if (partners) *partners = g.has_partners();
                     if (g.data_words() <= l.data_words) return std::move(g.out);
                 } catch (const usse::OutOfRegisters& e) {
                     reason = e.what;

@@ -927,6 +927,298 @@ struct AlphaJoiner {
 };
 } // namespace
 
+// ---- filters ----
+
+bool relax_filters(Module& m) {
+    if (m.stage != Stage::Fragment) return false;
+    bool changed = false;
+    for (Function& f : m.functions) {
+        if (f.id != m.entry) continue;
+        std::vector<const Instruction*> order;
+        std::map<Id, std::vector<const Instruction*>> users;
+        std::set<Id> good, raw; // raw: texels that nothing was added to yet
+        auto number = [&](Id id, auto& self) -> bool { // at most 1
+            const auto c = m.constants.find(id);
+            if (c == m.constants.end()) return false;
+            if (c->second.op == spv::OpConstantComposite) return std::all_of(c->second.ops.begin(), c->second.ops.end(), [&](Id x) { return self(x, self); });
+            float v;
+            if (c->second.op != spv::OpConstant || m.type(c->second.type).kind != Type::Float) return false;
+            std::memcpy(&v, &c->second.ops[0], 4);
+            return v >= -1 && v <= 1 && (v == 0 || v > 1e-3f || v < -1e-3f);
+        };
+        auto fits = [&](Id id) { return good.count(id) || number(id, number); };
+        for (const Block& b : f.blocks)
+            for (const Instruction& i : b.code) {
+                for_each_id(i, [&](Id id, size_t) { users[id].push_back(&i); });
+                if (!i.id) continue;
+                bool ok = false, texel = false;
+                const Type::Kind kind = i.type ? m.type(i.type).kind : Type::Void;
+                const bool numbers = kind == Type::Float || (kind == Type::Vector && m.type(m.type(i.type).element).kind == Type::Float);
+                if (numbers && !m.has(i.id, spv::DecorationNoContraction)) switch (i.op) {
+                case spv::OpImageSampleImplicitLod: case spv::OpImageSampleExplicitLod: case spv::OpImageSampleProjImplicitLod: case spv::OpImageSampleProjExplicitLod: ok = texel = true; break;
+                case spv::OpFAdd: ok = good.count(i.ops[0]) && good.count(i.ops[1]); break;
+                case spv::OpFMul: case spv::OpVectorTimesScalar: ok = (good.count(i.ops[0]) && number(i.ops[1], number)) || (good.count(i.ops[1]) && number(i.ops[0], number)); break;
+                case spv::OpVectorShuffle: ok = fits(i.ops[0]) && fits(i.ops[1]); texel = raw.count(i.ops[0]) || raw.count(i.ops[1]); break;
+                case spv::OpCompositeExtract: ok = good.count(i.ops[0]) != 0; texel = raw.count(i.ops[0]) != 0; break;
+                case spv::OpCompositeConstruct:
+                    ok = std::any_of(i.ops.begin(), i.ops.end(), [&](Id x) { return good.count(x) != 0; }) && std::all_of(i.ops.begin(), i.ops.end(), fits);
+                    texel = std::any_of(i.ops.begin(), i.ops.end(), [&](Id x) { return raw.count(x) != 0; });
+                    break;
+                case spv::OpSelect: ok = fits(i.ops[1]) && fits(i.ops[2]) && (good.count(i.ops[1]) || good.count(i.ops[2])); texel = raw.count(i.ops[1]) || raw.count(i.ops[2]); break;
+                case spv::OpPhi: // not in loops: what comes from another round is not known yet
+                    ok = true;
+                    for (size_t k = 0; k < i.ops.size(); k += 2) { ok = ok && good.count(i.ops[k]); texel = texel || raw.count(i.ops[k]); }
+                    break;
+                default: break;
+                }
+                if (!ok) continue;
+                good.insert(i.id);
+                if (texel) raw.insert(i.id);
+                order.push_back(&i);
+            }
+        // Texels that something else needs, too, keep 32 bits, with all that comes from them.
+        for (bool again = true; again;) {
+            again = false;
+            for (const Instruction* i : order) {
+                if (!good.count(i->id)) continue;
+                bool ok = !raw.count(i->id) || std::all_of(users[i->id].begin(), users[i->id].end(), [&](const Instruction* u) { return good.count(u->id) || u->op == spv::OpStore; });
+                if (i->op != spv::OpImageSampleImplicitLod && i->op != spv::OpImageSampleExplicitLod && i->op != spv::OpImageSampleProjImplicitLod && i->op != spv::OpImageSampleProjExplicitLod)
+                    for_each_id(*i, [&](Id x, size_t) { if (i->op != spv::OpPhi && !(i->op == spv::OpSelect && x == i->ops[0])) ok = ok && fits(x); else if (i->op == spv::OpPhi && m.value_type.count(x)) ok = ok && good.count(x); });
+                if (!ok) { good.erase(i->id); again = true; }
+            }
+        }
+        if (std::none_of(order.begin(), order.end(), [&](const Instruction* i) { return i->op == spv::OpFAdd && good.count(i->id); })) continue;
+        for (Id id : good) if (!m.has(id, spv::DecorationRelaxedPrecision)) { m.decorations[id][spv::DecorationRelaxedPrecision]; changed = true; }
+    }
+    return changed;
+}
+
+// ---- sines and cosines together ----
+
+namespace {
+struct WaveJoiner {
+    Module& m;
+    std::vector<Instruction>& code;
+    std::map<Id, size_t> at;
+    std::vector<Instruction> more;
+
+    void index() { at.clear(); for (size_t k = 0; k < code.size(); ++k) if (code[k].id) at[code[k].id] = k; }
+    const Instruction* definition(Id id) const { const auto d = at.find(id); return d == at.end() ? nullptr : &code[d->second]; }
+    int width(Id id) const { return m.words(m.value_type.at(id)); }
+    static bool is_wave(const Module& m, const Instruction& i) {
+        return i.op == spv::OpExtInst && i.ops[0] == m.glsl && (i.ops[1] == GLSLstd450Sin || i.ops[1] == GLSLstd450Cos) && !m.has(i.id, spv::DecorationNoContraction);
+    }
+    bool depends(const Instruction& i, const std::set<Id>& on, std::set<Id>& seen) const {
+        if (i.op == spv::OpPhi) return false; // what comes from another round
+        bool r = false;
+        for_each_id(i, [&](Id x, size_t) {
+            if (r || on.count(x)) { r = true; return; }
+            if (!seen.insert(x).second) return;
+            const Instruction* d = definition(x);
+            r = d && depends(*d, on, seen);
+        });
+        return r;
+    }
+    Id vector(Id number, int n) {
+        for (const auto& t : m.types) if (t.second.kind == Type::Vector && t.second.count == n && t.second.element == number) return t.first;
+        Type t;
+        t.kind = Type::Vector;
+        t.count = n;
+        t.element = number;
+        const Id id = m.bound++;
+        m.types[id] = t;
+        return id;
+    }
+    Id constant(Id number, float v) {
+        uint32_t bits;
+        std::memcpy(&bits, &v, 4);
+        for (const auto& c : m.constants) if (c.second.op == spv::OpConstant && c.second.type == number && c.second.ops[0] == bits) return c.first;
+        return keep(spv::OpConstant, number, {bits});
+    }
+    Id keep(spv::Op op, Id type, std::vector<uint32_t> ops) {
+        for (const auto& c : m.constants) if (c.second.op == op && c.second.type == type && c.second.ops == ops) return c.first;
+        Instruction i;
+        i.op = op;
+        i.type = type;
+        i.id = m.bound++;
+        i.ops = std::move(ops);
+        m.value_type[i.id] = type;
+        m.constants[i.id] = i;
+        return i.id;
+    }
+    Id add(spv::Op op, Id type, std::vector<uint32_t> ops, Id id = 0) {
+        Instruction i;
+        i.op = op;
+        i.type = type;
+        i.id = id ? id : m.bound++;
+        i.ops = std::move(ops);
+        m.value_type[i.id] = type;
+        more.push_back(i);
+        return i.id;
+    }
+    // x = y * constant: returns y
+    Id without_factor(Id x, float& factor) const {
+        const Instruction* d = definition(x);
+        if (!d || d->op != spv::OpFMul || width(x) != 1 || m.has(x, spv::DecorationNoContraction) || m.has(x, spv::DecorationRelaxedPrecision)) return x;
+        for (size_t k = 0; k < 2; ++k) {
+            const auto c = m.constants.find(d->ops[k]);
+            if (c == m.constants.end() || c->second.op != spv::OpConstant || m.is_constant(d->ops[1 - k])) continue;
+            float v;
+            std::memcpy(&v, &c->second.ops[0], 4);
+            factor *= v;
+            return d->ops[1 - k];
+        }
+        return x;
+    }
+    bool step() {
+        for (size_t first = 0; first < code.size(); ++first) {
+            if (!is_wave(m, code[first])) continue;
+            std::vector<Instruction> group{code[first]};
+            std::set<Id> ids{code[first].id};
+            int lanes = width(code[first].id);
+            for (size_t k = first + 1; k < code.size(); ++k) {
+                if (!is_wave(m, code[k]) || lanes + width(code[k].id) > 4) continue;
+                std::set<Id> seen, back;
+                bool ok = !depends(code[k], ids, seen);
+                for (const Instruction& g : group) ok = ok && !depends(g, {code[k].id}, back);
+                if (!ok) continue;
+                group.push_back(code[k]);
+                ids.insert(code[k].id);
+                lanes += width(code[k].id);
+            }
+            if (group.size() == 1 && lanes < 3) continue;
+            const Type& t = m.type(group[0].type);
+            const Id number = t.kind == Type::Vector ? t.element : group[0].type, type = vector(number, lanes);
+            more.clear();
+            std::vector<uint32_t> angles, factors, offsets;
+            for (const Instruction& g : group) {
+                float factor = 0.15915494309f;
+                angles.push_back(without_factor(g.ops[2], factor));
+                for (int l = 0; l < width(g.id); ++l) {
+                    factors.push_back(constant(number, factor));
+                    offsets.push_back(constant(number, g.ops[1] == GLSLstd450Sin ? 0.25f : 0.5f));
+                }
+            }
+            auto all = [&](float v) { return keep(spv::OpConstantComposite, type, std::vector<uint32_t>(size_t(lanes), constant(number, v))); };
+            // cos(2 pi t) as in Generator::cos_turns, but half a turn is added at once
+            const Id x = angles.size() == 1 ? angles[0] : add(spv::OpCompositeConstruct, type, angles);
+            const Id turns = add(spv::OpFAdd, type, {add(spv::OpFMul, type, {x, keep(spv::OpConstantComposite, type, factors)}), keep(spv::OpConstantComposite, type, offsets)});
+            const Id part = add(spv::OpFSub, type, {add(spv::OpExtInst, type, {m.glsl, GLSLstd450Fract, turns}), all(0.5f)});
+            const Id z = add(spv::OpFSub, type, {all(0.25f), add(spv::OpExtInst, type, {m.glsl, GLSLstd450FAbs, part})});
+            const Id square = add(spv::OpFMul, type, {z, z});
+            Id r = all(-15.0946426f);
+            for (const float c : {42.0586939f, -76.7058597f, 81.6052493f, -41.3417022f, 6.28318531f}) r = add(spv::OpFAdd, type, {add(spv::OpFMul, type, {r, square}), all(c)});
+            r = add(spv::OpFMul, type, {r, z});
+            uint32_t l = 0;
+            for (const Instruction& g : group) {
+                const uint32_t n = uint32_t(width(g.id));
+                if (n == 1) add(spv::OpCompositeExtract, g.type, {r, l}, g.id);
+                else {
+                    std::vector<uint32_t> ops{r, r};
+                    for (uint32_t k = 0; k < n; ++k) ops.push_back(l + k);
+                    add(spv::OpVectorShuffle, g.type, ops, g.id);
+                }
+                l += n;
+            }
+            // Everything stays where it is, only what the group needs moves in front of it.
+            std::vector<Instruction> old;
+            for (size_t k = 0; k < code.size(); ++k) {
+                if (k == first) old.insert(old.end(), more.begin(), more.end());
+                if (!ids.count(code[k].id) || !code[k].id) old.push_back(code[k]);
+            }
+            code = std::move(old);
+            index();
+            std::vector<Instruction> sorted;
+            std::set<Id> done;
+            auto put = [&](auto& self, const Instruction& i) -> void {
+                if (i.id && !done.insert(i.id).second) return;
+                if (i.op != spv::OpPhi) for_each_id(i, [&](Id q, size_t) { const Instruction* d = definition(q); if (d && !done.count(q)) self(self, *d); });
+                sorted.push_back(i);
+            };
+            for (const Instruction& i : code) put(put, i);
+            code = std::move(sorted);
+            index();
+            return true;
+        }
+        return false;
+    }
+};
+} // namespace
+
+void join_waves(Module& m) {
+    for (Function& f : m.functions)
+        for (Block& b : f.blocks) {
+            // Without writes to memory the order is free. Outputs may be written, if nothing reads them.
+            auto output = [&](const Instruction& i) { return m.type_of(i.ops[0]).storage == spv::StorageClassOutput; };
+            if (std::any_of(b.code.begin(), b.code.end(), [&](const Instruction& i) {
+                    return i.op == spv::OpFunctionCall || i.op == spv::OpCopyMemory || (i.op == spv::OpStore && !output(i)) || (i.op == spv::OpLoad && output(i)); })) continue;
+            WaveJoiner j{m, b.code, {}, {}};
+            j.index();
+            while (j.step()) {}
+        }
+}
+
+void join_extremes(Module& m) {
+    for (Function& f : m.functions) {
+        std::map<Id, int> uses;
+        for (const Block& b : f.blocks) for (const Instruction& i : b.code) for_each_id(i, [&](Id id, size_t) { ++uses[id]; });
+        for (Block& b : f.blocks) {
+            WaveJoiner j{m, b.code, {}, {}};
+            j.index();
+            std::map<std::pair<Id, Id>, Id> pairs; // the largest and the least of the same numbers share them
+            auto extreme = [&](const Instruction& i) {
+                return i.op == spv::OpExtInst && i.ops[0] == m.glsl && (i.ops[1] == GLSLstd450FMin || i.ops[1] == GLSLstd450FMax) && m.type(i.type).kind == Type::Float && !m.has(i.id, spv::DecorationNoContraction);
+            };
+            std::set<Id> inner;
+            const std::vector<Instruction> code = b.code;
+            std::vector<Instruction> r;
+            std::map<Id, std::vector<Id>> leaves;
+            for (const Instruction& i : code) {
+                if (!extreme(i)) continue;
+                std::vector<Id>& l = leaves[i.id];
+                for (size_t k = 2; k < 4; ++k) {
+                    const Instruction* d = j.definition(i.ops[k]);
+                    if (d && extreme(*d) && d->ops[1] == i.ops[1] && uses[d->id] == 1) { inner.insert(d->id); const std::vector<Id> more = leaves[d->id]; l.insert(l.end(), more.begin(), more.end()); }
+                    else l.push_back(i.ops[k]);
+                }
+            }
+            bool any = false;
+            for (const Instruction& i : code) {
+                if (!extreme(i)) { r.push_back(i); continue; }
+                std::vector<Id> l = leaves[i.id], fixed;
+                std::sort(l.begin(), l.end());
+                l.erase(std::unique(l.begin(), l.end()), l.end());
+                for (size_t k = 0; k < l.size();) if (m.is_constant(l[k])) { fixed.push_back(l[k]); l.erase(l.begin() + long(k)); } else ++k;
+                if (inner.count(i.id) || l.size() < 4) { r.push_back(i); continue; } // what is not needed any more goes later
+                any = true;
+                j.more.clear();
+                const Id type = j.vector(i.type, 2);
+                std::vector<Id> two;
+                size_t k = 0;
+                for (; k + 1 < l.size(); k += 2) {
+                    Id& p = pairs[{l[k], l[k + 1]}];
+                    if (!p) p = j.add(spv::OpCompositeConstruct, type, {l[k], l[k + 1]});
+                    two.push_back(p);
+                }
+                Id v = two[0];
+                for (size_t q = 1; q < two.size(); ++q) v = j.add(spv::OpExtInst, type, {m.glsl, i.ops[1], v, two[q]});
+                std::vector<Id> rest(l.begin() + long(k), l.end());
+                rest.insert(rest.end(), fixed.begin(), fixed.end());
+                const Id x = j.add(spv::OpCompositeExtract, i.type, {v, 0}), y = j.add(spv::OpCompositeExtract, i.type, {v, 1});
+                Id s = j.add(spv::OpExtInst, i.type, {m.glsl, i.ops[1], x, y}, rest.empty() ? i.id : 0);
+                for (size_t q = 0; q < rest.size(); ++q) s = j.add(spv::OpExtInst, i.type, {m.glsl, i.ops[1], s, rest[q]}, q + 1 == rest.size() ? i.id : 0);
+                r.insert(r.end(), j.more.begin(), j.more.end());
+            }
+            if (!any) continue;
+            // Unused steps of the old chains
+            std::map<Id, int> now;
+            for (const Instruction& i : r) for_each_id(i, [&](Id id, size_t) { ++now[id]; });
+            for (size_t k = r.size(); k-- > 0;) if (inner.count(r[k].id) && !now[r[k].id]) { for_each_id(r[k], [&](Id id, size_t) { --now[id]; }); r.erase(r.begin() + long(k)); }
+            b.code = std::move(r);
+        }
+    }
+}
+
 bool join_alpha(Module& m) {
     if (m.stage != Stage::Fragment) return false;
     Id four = 0;

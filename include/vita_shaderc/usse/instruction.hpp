@@ -85,6 +85,7 @@ int unit(Reg, int component = 0);
 
 bool is_memory(Opcode);       // finishes later, needs a Wait before its result is used
 bool ends_block(Opcode);      // nothing moves across it
+size_t work(const std::vector<Instruction>&);  // instructions that take time: empty ones and waits do not (measured)
 bool can_forbid_switch(Opcode);
 
 } // namespace vsc::usse

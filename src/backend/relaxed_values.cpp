@@ -53,9 +53,20 @@ int Generator::color_lane(Id id, int w) const {
 
 // Can this user of a word read 16 bits?
 bool Generator::reads_half(const Instruction* u, Id id, int w) {
-    if (u->op == spv::OpSelect) { const auto t = half_tests.find(u); return t != half_tests.end() && t->second == id; } // its values are uniforms
+    if (u->op == spv::OpSelect) {
+        const auto t = half_tests.find(u);
+        if (t != half_tests.end() && t->second == id) return true;
+        if (!relaxed.count(u)) return false;
+        for (size_t o = 1; o < 3; ++o) for (const Word& x : map.of(u->ops[o])) if (x.kind == Word::Value && x.id == id) return true;
+        return false;
+    }
     if (half_test(u)) return true;
     return relaxed.count(u) || (u->op == spv::OpReturn && color_lane(id, w) >= 0);
+}
+
+bool Generator::uniform_choice(const Instruction& i) {
+    for (size_t o = 1; o < 3; ++o) for (const Word& x : map.of(i.ops[o])) if (!is_uniform(x)) return false;
+    return true;
 }
 
 bool Generator::half_test(const Instruction* c) {
@@ -82,12 +93,11 @@ void Generator::find_relaxed_values() {
             if (is_texel(i.op)) { texels.push_back(&i); continue; }
             const Type& t = m.type(i.type);
             const Type& number = t.kind == Type::Vector ? m.type(t.element) : t;
-            // One condition chooses between uniforms or constants for others with 16 bits.
+            // One condition chooses between uniforms or constants for others with 16 bits, or between mediump values.
             if (i.op == spv::OpSelect && number.kind == Type::Float && !use.uniform.count(&i) && !map.is_alias(i)) {
                 const Words& c = map.of(i.ops[0]);
                 bool ok = std::all_of(c.begin(), c.end(), [&](const Word& x) { return x == c[0]; });
-                for (int o = 1; o < 3; ++o) for (const Word& x : map.of(i.ops[size_t(o)])) ok = ok && is_uniform(x);
-                if (ok) relaxed.insert(&i);
+                if (ok && (uniform_choice(i) || (m.has(i.id, spv::DecorationRelaxedPrecision) && !m.has(i.id, spv::DecorationNoContraction)))) relaxed.insert(&i);
                 continue;
             }
             if (number.kind != Type::Float || !m.has(i.id, spv::DecorationRelaxedPrecision) || m.has(i.id, spv::DecorationNoContraction)) continue;
@@ -133,7 +143,7 @@ void Generator::find_relaxed_values() {
                         near = near || (d && (kept.count(d) || relaxed_texels.count(x.id)));
                     }
                 }
-                if (near && (r->op != spv::OpSelect || all)) { kept.insert(r); more = true; }
+                if (near && (r->op != spv::OpSelect || all || !uniform_choice(*r))) { kept.insert(r); more = true; }
             }
         }
         again = kept.size() != relaxed.size();
@@ -525,8 +535,14 @@ bool Generator::relaxed_operation(const Instruction& i) {
         for (size_t o = 0; o < 2; ++o) {
             Words all = w[o];
             for (int l = 0; l < 4; ++l) if (!(mask >> l & 1)) all[size_t(l)] = w[o][size_t(lanes[0] + shift)];
-            from[o] = packed_uniforms(all, nullptr);
+            if (uniform(w[o])) { from[o] = packed_uniforms(all, nullptr); continue; }
+            const Half h = half_source(w[o]);
+            bool plain = !h.neg && !h.abs;
+            for (int l = 0; l < 4; ++l) plain = plain && (!(mask >> l & 1) || h.pick[l] == l);
+            from[o] = plain ? h.r : e.scratch(2)[0];
+            if (!plain) half_copy(from[o], mask, h, false);
         }
+        const Reg to = keep ? e.scratch(2)[0] : d; // whole words are written
         const Instruction* test = c.kind == Word::Value && use.fused(c.id, c.index) ? map.definition(c.id) : nullptr;
         if (test && half_tests.count(&i)) {
             const Word x = map.of(test->ops[0]).at(0);
@@ -543,24 +559,32 @@ bool Generator::relaxed_operation(const Instruction& i) {
             x2.half = true;
             x2.mask = 3;
             x2.test = test->op == spv::OpFOrdEqual ? usse::Test::Eq : usse::Test::Le;
-            x2.d = d;
+            x2.d = to;
             x2.s[0].r = r;
             for (size_t o = 0; o < 2; ++o) { x2.s[o + 1].r = from[c.neg ? 1 - o : o]; x2.s[o + 1].lanes = usse::Lanes::XY; }
             e.emit(x2);
+            if (keep) half_copy(d, mask, place(to), true);
             break;
         }
-        e.predicate(0, condition(c));
-        for (size_t o = 2; o-- > 0;) {
+        Condition wanted = condition(c);
+        if (wanted.kind == Condition::All && wanted.inverted) { wanted.inverted = false; std::swap(from[0], from[1]); } // the opposite takes less
+        e.predicate(0, wanted);
+        // The register of the result may be the one of a value that ends here.
+        const bool first = from[0] == to;
+        for (size_t k = 0; k < 2; ++k) {
+            const size_t o = first ? k : 1 - k;
+            if (from[o] == to) continue;
             usse::Instruction x;
             x.op = Opcode::MovPair;
             x.half = true;
             x.mask = 3;
-            x.d = d;
+            x.d = to;
             x.s[0].r = from[o];
             x.s[0].lanes = usse::Lanes::XY;
-            x.predicate = o ? 0 : 1;
+            x.predicate = !k ? 0 : first ? 5 : 1;
             e.emit(x);
         }
+        if (keep) half_copy(d, mask, place(to), true);
         break;
     }
     default:

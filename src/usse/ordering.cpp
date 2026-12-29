@@ -399,7 +399,7 @@ private:
 double price(std::vector<Instruction> c) {
     finish(c);
     if (!validate(c).empty()) return 1e9;
-    double r = double(c.size());
+    double r = double(work(c)) + 0.01 * double(c.size());
     int since = 100;
     for (const Instruction& i : c) {
         if (is_memory(i.op)) since = 0;

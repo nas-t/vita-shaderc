@@ -22,6 +22,8 @@ There is no intermediate representation of our own. `backend/value_mapping` is a
    first, sums are ordered so that products join them, and common factors are taken out (a * x + b * x * y becomes
    x * (a + b * y)). (x - a) * b becomes x * b - a * b if a and b are the same for all pixels, and dot products that differ
    only in signs, also those in `reflect` and `refract`, are calculated once. Powers with small whole exponents become products.
+   Sines and cosines of a block that do not need each other are calculated in one vector (`join_waves`), and the least and
+   the largest of four or more numbers two pairs at a time (`join_extremes`).
 3. **Use of values.** For every component: needed or not, first and last position. Work that only depends on
    uniforms moves to the secondary program, which runs once for each draw call.
 4. **Translation.** Blocks are visited in order. Registers are taken when a value appears and given back
@@ -33,6 +35,8 @@ There is no intermediate representation of our own. `backend/value_mapping` is a
    only multiply texels by small numbers and add them, calculate with 16 bits (`backend/half_values.cpp`).
    Arithmetic that is marked as `mediump` in a fragment shader also takes 16 bits, four lanes in one instruction
    (`backend/relaxed_values.cpp`). `--no-mediump` calculates it with 32 bits.
+   `relax_filters` in `spirv/algebra` marks sums of texels with constant factors up to 1, and choices between such sums, in the
+   same way. `--no-half` leaves that out.
    A choice between uniforms by such a number is one instruction, and what follows it is calculated for both values in
    the secondary program (`choice` and `test` in `spirv/algebra.cpp`). A colour that is the same everywhere is packed there.
    In a shader that discards pixels, `order_discards` calculates first what decides about that, so that the rest,
@@ -55,10 +59,14 @@ There is no intermediate representation of our own. `backend/value_mapping` is a
    makes one instruction of two copies, or of two equal operations, whose results are the two registers of a pair.
    `square_inside` reads both factors of a squared length from the internal register, so that a second operation fits
    into the instruction.
-   Several versions of a program are translated to the end and the shortest one is taken: with and without `widen`, which
+   `half_dots` lets a dot product load 16-bit numbers directly. `widen` may also take two instructions with two lanes each
+   in place of two loads and one instruction.
+   Several versions of a program are translated to the end and the shortest one is taken, without counting `nop` and Wait,
+   which take no time: with and without `widen`, which
    also runs a second time and rates each step by the length behind the scheduler, with the textures early
    (`early_textures`) or late (`late_textures`), and with or without `output_steps`. The best ones go through the search
-   for a better order. This takes most of the time of the compiler.
+   for a better order. One version puts two numbers that later form a vector into a pair of registers from the start
+   (`find_partners`). This takes most of the time of the compiler.
    `join_tests` calculates max(x, 0) and its test in one instruction.
    `usse::output_steps` lets the last step write the colour with 16 bits itself, `usse::discard_early` moves work that only
    the colour needs behind the `kill`, and `usse::share_places` gives the temporaries new places, so that fewer are used.

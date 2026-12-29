@@ -50,11 +50,21 @@ TEST(backend, "derivatives and built-in inputs") { check("derivatives and built-
 TEST(backend, "discard and depth") { check("discard and depth"); }
 TEST(backend, "joined steps") { check("joined steps"); }
 TEST(backend, "3D") { check("3D"); }
+TEST(backend, "chains") { check("chains"); }
 TEST(backend, "GLSL ES 1.00") { check("GLSL ES 1.00"); }
 TEST(backend, "vertex programs") { check("vertex programs"); }
 
 // Whole files: those of the time measurement and those in the folder that the
 // environment variable VSC_MORE_SHADERS names
+// "probe" only measures the hardware.
+TEST(backend, "every group of shaders has a test") {
+    for (const test::Shader& s : test::shaders()) {
+        bool any = s.group == "probe";
+        for (const test::Case& c : test::cases()) any |= c.group == "backend" && c.name == s.group;
+        if (!any) { test::fail(s.group.c_str(), 0, "has no test"); break; }
+    }
+}
+
 TEST(backend, "whole shaders") {
     // The tests may run on another computer than the one that built them.
     std::vector<std::string> folders;

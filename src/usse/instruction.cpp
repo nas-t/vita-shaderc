@@ -1,5 +1,7 @@
 #include "vita_shaderc/usse/instruction.hpp"
 
+#include <algorithm>
+
 namespace vsc::usse {
 
 int unit(Reg r, int component) {
@@ -11,6 +13,9 @@ int unit(Reg r, int component) {
 }
 
 bool is_memory(Opcode o) { return o == Opcode::Sample || o == Opcode::Fetch; }
+size_t work(const std::vector<Instruction>& c) {
+    return size_t(std::count_if(c.begin(), c.end(), [](const Instruction& i) { return i.op != Opcode::Nop && i.op != Opcode::NopEnd && i.op != Opcode::Wait; }));
+}
 bool ends_block(Opcode o) { return o >= Opcode::Branch; }
 bool can_forbid_switch(Opcode o) { return !is_memory(o) && !(o >= Opcode::Test); }
 

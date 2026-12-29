@@ -63,6 +63,8 @@ bool output_steps(std::vector<Instruction>&, int early, bool& early_half);
 // saves the conversion (through_internal.cpp).
 void through_internal(std::vector<Instruction>&);
 
+// A dot product takes 16-bit numbers directly from their registers (transforms.cpp).
+void half_dots(std::vector<Instruction>&);
 // The square of a vector takes both operands from the internal register, if they are the same words (transforms.cpp).
 void square_inside(std::vector<Instruction>&);
 // Dot products that feed others or an output (transforms.cpp)

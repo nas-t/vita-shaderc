@@ -72,9 +72,10 @@ All others have 32 bits. Most float instructions work on pairs that start at an 
 - **Time:** nearly every instruction takes one step, also with four lanes, and also Rcp, Rsq, Log and Exp. Operands of
   all kinds of registers are equally fast. Only secondary attributes together with other registers, or two different ones
   in an instruction with two operands, can take 0.1 to 0.25 steps more; it depends on the numbers of the registers.
-  `nop` costs next to nothing. A texel with 32-bit numbers costs more than one with
-  16-bit numbers: nine for each pixel took 48 ms and 37 ms in the same program. Another number
-  of temporaries changed the time of one program by up to a tenth, without a clear rule.
+  `nop` and Wait take no measurable time: a program with 32 of them in place of 32 Mul was as fast as one without
+  both. So only the other instructions count for the length of a program. A texel with 32-bit numbers costs more than
+  one with 16-bit numbers: nine for each pixel took 48 ms and 37 ms in the same program. The number of temporaries
+  (9 to 32 in the header) and the order of the texture reads made no difference.
 - **Quads:** an implicit texture read in a branch that not all four pixels take hangs the GPU.
 - **Helper pixels** outside of the triangle skip instructions with `skipinv`, but always run branches. So everything
   that decides about a branch must run without `skipinv`. Otherwise they use a condition that an earlier program left

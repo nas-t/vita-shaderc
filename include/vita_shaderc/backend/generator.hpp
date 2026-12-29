@@ -19,6 +19,7 @@ struct Layout {
     int uniform_words = 100;   // of the default buffer in secondary attributes
     bool fold = false;           // see ValueMap
     bool half_values = true;     // filters with 16 bits, see half_values.cpp
+    bool partners = true;        // numbers that form a vector later lie side by side
     bool join_loads = true;      // neighbours in a uniform buffer arrive together
     int data_words = 0;        // constants, addresses and samplers
     bool hoist = true;         // work on uniforms goes to the secondary program
@@ -33,6 +34,7 @@ public:
     gxm::Metadata out;
     int data_words() const { return e.data.used; }
     bool folds() const { return map.folds; }
+    bool has_partners() const { return !partners.empty(); }
 
 private:
     enum class Kind : uint8_t { Float, Int, Bool };
@@ -83,6 +85,8 @@ private:
     std::map<Id, HalfValue> halves;
     std::map<Id, Reg> half_places;
     int half_early = -1;         // number of the early texture with 16 bits
+    void find_partners();
+    std::map<spirv::Id, std::pair<spirv::Id, int>> partners; // the other number, and the word of the pair for this one
     void find_half_values();
     bool half_operation(const Instruction&);
     int last_use(Id) const;
@@ -105,6 +109,7 @@ private:
     int color_lane(Id, int w) const;
     bool reads_half(const Instruction* user, Id, int w);
     bool half_test(const Instruction* compare); // tests a number with 16 bits for a choice between uniforms
+    bool uniform_choice(const Instruction&);
     bool only_tested(const Instruction&);
     std::map<const Instruction*, spirv::Id> half_tests; // choices and the numbers they test
     std::set<const Instruction*> tested;                // numbers for nothing but such tests
