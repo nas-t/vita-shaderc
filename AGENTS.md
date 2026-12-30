@@ -344,7 +344,7 @@ const char *sceShaccCgGetParameterUserType(const void *parameter) { return ""; }
 6. Test with the caches deleted and with `libshacccg.suprx` renamed on the console, if its owner agrees.
 
 Example: [Dusklight for the PS Vita](https://github.com/nas-t/dusklight-vita) (may be private), folder `platforms/vita`: `src/shader_cg.cpp`
-has the thread, the cache and the list of unknown shaders, `src/no_shark.c` the file above.
+has the thread, the cache and the list of unknown shaders. It uses vitaGL2, so it does not need the file above.
 
 ## When something is wrong
 
@@ -363,6 +363,40 @@ has the thread, the cache and the list of unknown shaders, `src/no_shark.c` the 
 | Banding in colours | leave out `mediump` for a test, or `--no-mediump` |
 | Every shader is refused on the Vita, or it crashes there | heap, stack, or two calls at the same time |
 | Wrong picture, good on the PC with OpenGL | try `--no-opt`, `--no-schedule`, `--no-wide` one by one. If one helps, it is a bug of the compiler: keep the shader for a report |
+
+## Rules for changes to the compiler
+
+What belongs here: everything between GLSL or SPIR-V and the finished GXP file, for every game and library.
+
+| Change | Place |
+|---|---|
+| A shader is refused, wrong or slow, although its source is right | here, not as a workaround in the game or in vitaGL2 |
+| OpenGL functions, state and drawing | [vitaGL2](https://github.com/nas-t/vitaGL2) |
+| How one game writes its shaders | in that game |
+
+- **Correct first.** An optimisation is only allowed where the result stays the same for all inputs, or where the source permits the difference
+  (`mediump`, the documented options). If the compiler cannot prove it, it leaves the code as it is.
+- No names or hashes of shaders and no special case for one game. Reduce the shader to the smallest one that shows the problem and find the
+  general rule behind it.
+- What cannot be translated is an error with a message, never a silent guess. What is translated with another meaning is a
+  warning. Update `docs/spirv-support.md` with it.
+- The place of a change follows `docs/architecture.md`: arithmetic in `spirv/algebra`, translation in `backend/`, single instructions in
+  `usse/`. SPIR-V stays the only intermediate form.
+- What is known about the hardware comes from measurements on a console or from open sources, and is written down in `docs/`. Mark a guess as one.
+- The compiler gives the same output for the same input, on the PC and on the Vita.
+- Options and the C++ and C interfaces stay compatible. A new option needs a reason that the compiler cannot decide by itself.
+- Remove what is no longer used, also debugging code. A comment says why, in simple English.
+
+Before a commit:
+
+1. All tests: `ctest --test-dir build -j 8`. A fixed bug or a new optimisation brings a shader that fails, or stays slow, without the change. No
+   existing test is weakened to make it pass.
+2. If instructions, registers or their order change: `hardware-tests` on a console.
+3. If speed is the reason: compare the GPU time before and after with `hardware-tests/bench`, and look at other shaders that become slower.
+4. Build the library for the Vita again (`vita/build.py`).
+5. State in the commit message or the answer what was not tested.
+
+One subject for each commit. Commit, push and tag only when the owner asks for it, and never rewrite what has been pushed.
 
 ## Rules for agents
 
