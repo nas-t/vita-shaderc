@@ -1,8 +1,8 @@
 # vita-shaderc
 
 A native shader compiler for the PlayStation Vita. It translates GLSL 450 (or SPIR-V 1.0) into GXP
-files that `sceGxm` loads directly. It runs on the PC and needs neither the console nor any part of
-the official SDK.
+files that `sceGxm` loads directly. It runs on the PC and, as a library, on the console itself. It needs
+no part of the official SDK, also not `libshacccg.suprx`.
 
     GLSL 450 -> glslang -> SPIR-V 1.0 -> validation -> analysis -> USSE instructions
              -> registers -> scheduling -> encoder -> GXP
@@ -50,8 +50,12 @@ with a different meaning gives a warning (see `docs/spirv-support.md`).
 `vita/` builds the compiler as a library for the PS Vita, so that a program can translate shaders while it runs. See
 [vita/README.md](vita/README.md).
 
+Games can use it in place of Sony's compiler, but it reads GLSL and not Cg. vitaGL2, a continuation of vitaGL, has it built in for
+GLSL sources and for the fixed function pipeline. [AGENTS.md](AGENTS.md) describes all ways step by step.
+
 ## Documentation
 
+- [building, using and putting it into games in place of Sony's compiler](AGENTS.md), written for coding agents
 - [architecture](docs/architecture.md)
 - [GLSL ES 1.00](docs/glsl-es.md)
 - [supported SPIR-V](docs/spirv-support.md)
@@ -79,7 +83,7 @@ programs that fail there.
 ## State
 
 All test shaders give the right pixels on a real console (firmware 3.60), among them textures, branches, loops and
-discard. Not supported yet: shaders that read the colour already in the picture. Long branches together with `discard`
+discard. Clip planes are tested there with vitaGL2. Not supported yet: shaders that read the colour already in the picture. Long branches together with `discard`
 and a texture behind them can hang the GPU; the compiler warns about them.
 
 ## Third-party software
