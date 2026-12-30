@@ -61,6 +61,7 @@ GLSL sources and for the fixed function pipeline. [AGENTS.md](AGENTS.md) describ
 - [supported SPIR-V](docs/spirv-support.md)
 - [USSE instructions](docs/usse-instructions.md)
 - [GXP format](docs/gxp-format.md)
+- [open items](docs/open-items.md)
 
 ## Tests
 
