@@ -502,7 +502,7 @@ void Emitter::pack_half(Reg d, const Vec& in) {
     pack(0, 4);
 }
 
-Src Emitter::dot(const Vec& x, const Vec& y, const Reg* to) {
+Src Emitter::dot(const Vec& x, const Vec& y, const Reg* to, int clip) {
     const Reg d = to ? *to : scratch(1)[0];
     const size_t n = x.size();
     if (n == 2) {
@@ -547,6 +547,7 @@ Src Emitter::dot(const Vec& x, const Vec& y, const Reg* to) {
     usse::Instruction i = make(Opcode::Dot);
     i.dims = int(n);
     i.d = d;
+    i.clip = clip;
     i.s[0] = operand({o[0].r.bank, low}, Lanes::XX, o[0].neg, o[0].abs);
     i.s[1].r = {Bank::Internal, 0};
     if (direct) for (size_t k = 0; k < n; ++k) i.sel[k] = uint8_t(o[k].r.n - low);

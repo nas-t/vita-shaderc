@@ -550,7 +550,7 @@ void Generator::arithmetic(const Instruction& i, const std::vector<int>& lanes, 
         e.mad(y, negate(i.op == spv::OpFMod ? e.floor(t) : truncate(t)), x, &d);
         break;
     }
-    case spv::OpDot: { const Vec x = sources(i.ops[0]), y = sources(i.ops[1]); e.dot(x, y, &d[0]); break; }
+    case spv::OpDot: { const Vec x = sources(i.ops[0]), y = sources(i.ops[1]); e.dot(x, y, &d[0], clip_plane(d[0])); break; }
     case spv::OpMatrixTimesVector: {
         const int rows = m.words(i.type);
         const Vec v = sources(i.ops[1]);

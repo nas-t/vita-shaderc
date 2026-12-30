@@ -78,6 +78,8 @@ private:
     void allocate_variables();
     Regs allocate(const Instruction&, const std::vector<int>& lanes);
     void write_outputs();
+    int clip_plane(Reg) const; // 1 + number of the plane whose distance goes to this register, 0: none
+    void check_clip_planes() const;
     void finish();
     struct EarlyTexture { int unit; int coordinates; bool cube; std::vector<const Instruction*> users; };
     std::vector<EarlyTexture> early_textures;

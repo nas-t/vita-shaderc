@@ -100,7 +100,7 @@ public:
     Vec floor(const Vec& a) { return negate(alu(Opcode::Frc, splat(0, a.size()), a)); } // may give -0
     Vec scalar(Opcode, const Vec& a, const Regs* d = nullptr); // Rcp, Rsq, Log, Exp
     Vec sqrt(const Vec& a, const Regs* d = nullptr) { return scalar(Opcode::Rcp, scalar(Opcode::Rsq, a), d); }
-    Src dot(const Vec& a, const Vec& b, const Reg* d = nullptr);
+    Src dot(const Vec& a, const Vec& b, const Reg* d = nullptr, int clip = 0); // clip: see usse::Instruction, not with two lanes
     // (t test 0) ? x : y
     Vec select(Test, const Vec& t, const Vec& x, const Vec& y, const Regs* d = nullptr);
     Vec select(const std::vector<Condition>&, const Vec& x, const Vec& y, const Regs* d = nullptr);

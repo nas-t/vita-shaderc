@@ -661,6 +661,8 @@ struct Machine {
     size_t pc = 0;
     int inc[4][17]{};
     uint32_t back_face = 0;
+    float clip[8]{};         // what dot products gave to the clip planes
+    unsigned clip_planes = 0;
 
     uint32_t* bank(Bank b) {
         switch (b) {
@@ -1164,7 +1166,7 @@ struct Runner {
             }
             for (int c = 0; c < 4; ++c) if (mask >> c & 1) setf(m, i.d, c, f[c], od);
             if (i.op == Op::Dot) {
-                if (i.a) for (float& x : f) x = 0;
+                if (i.a) { m.clip[i.b] = f[0]; m.clip_planes |= 1u << i.b; }
                 mask = (mask << 1 | mask >> 3) & 15;
             }
         }
@@ -1523,7 +1525,15 @@ Result run(const Program& p, const Inputs& in) {
             take("texcoord" + std::to_string(t), k == 7 ? 4 : k == 3 ? 3 : 2);
         }
         if (o1 & 0x100) take("psize", 1);
-        for (unsigned c = 0; c < 8; ++c) if (o1 >> c & 1) take("clip" + std::to_string(c), 1);
+        // Measured: the hardware clips with the result of a dot product that names the plane, not with the register.
+        for (unsigned c = 0; c < 8; ++c) {
+            if (!(o1 >> c & 1)) continue;
+            const std::string name = "clip" + std::to_string(c);
+            take(name, 1);
+            if (!(m.clip_planes >> c & 1)) result.error = name + " has no dot product";
+            else if (as_bits(result.values[name][0]) != as_bits(m.clip[c])) result.error = name + " is not what the dot product gave";
+        }
+        if (m.clip_planes & ~(o1 & 255u)) result.error = "a dot product for a clip plane that the program does not have";
         result.values["registers"] = {float(reg)};
     }
     if (result.error.empty()) result.error = r.error;

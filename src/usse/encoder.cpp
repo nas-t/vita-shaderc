@@ -243,7 +243,8 @@ uint64_t encode(const Instruction& i, int offset) {
             | field(i.sel[1], 16) | field(i.sel[2], 14) | field(pair6(a.r), 8) | field(uint64_t(i.sel[0] >> 1), 7) | field(pair6(b.r), 1) | uint64_t(i.sel[0] & 1) | s1(a.r) | s2(b.r);
         break;
     case Opcode::Dot:
-        w = top(3) | skip | vector_pred | field(i.dims == 4, 52) | field(3, 47) | field(i.d.bank == Bank::Internal ? i.mask : i.d.n & 1 ? 2 : 1, 39) | field(a.neg, 38) | field(a.abs, 37) | dest_bank(i.d)
+        if (i.clip && i.d.bank != Bank::Output) throw Error("internal error: distance to a clip plane");
+        w = top(3) | skip | vector_pred | field(i.clip > 0, 54) | field(uint64_t(i.clip ? check(i.clip - 1, 8) : 0), 34) | field(i.dims == 4, 52) | field(3, 47) | field(i.d.bank == Bank::Internal ? i.mask : i.d.n & 1 ? 2 : 1, 39) | field(a.neg, 38) | field(a.abs, 37) | dest_bank(i.d)
             | field(pair6(i.d), 22) | field(i.one ? 15 : 4, 18) | field(uint64_t(b.r.n), 28) | field(uint64_t(i.sel[0] | i.sel[1] << 3 | i.sel[2] << 6 | (i.dims == 4 ? i.sel[3] : 3) << 9), 6)
             | pair6(a.r) | s1(a.r);
         break;

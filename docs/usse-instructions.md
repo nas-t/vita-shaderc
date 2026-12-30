@@ -32,6 +32,9 @@ All others have 32 bits. Most float instructions work on pairs that start at an 
   With 16-bit numbers (4 in the field at bit 40) it chooses four of them, and each lane tests its own.
 - **Dot:** the number of the lanes of the internal operand can be 15 with four lanes: x, y, z and the number 1. An internal
   result goes to the lanes of the mask, the others stay.
+  Only a dot product can give the distance to a clip plane: bit 54 is set, bits 34 to 36 name the plane, and the result
+  also goes to the output register of `gl_ClipDistance`. If a program writes that register in another way, the hardware
+  clips with the distances of an earlier program. So every other value becomes x / 4 + x / 4 + x / 2.
 - **Internal registers** hold 32 bits in each lane, also for instructions with 16-bit numbers. They write and read them
   without a conversion.
 - **Test:** two tests, on zero and on the sign. Bit 39 set: both must pass. Clear: one is enough. `<= 0` and `>= 0`

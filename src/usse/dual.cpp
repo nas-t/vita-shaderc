@@ -161,6 +161,7 @@ std::vector<Half> forms(const Instruction& i) {
         break;
     }
     case Opcode::Dot: {
+        if (i.clip) break; // only the single instruction can clip
         h.code = 1;
         h.count = 2;
         h.dims = i.dims;

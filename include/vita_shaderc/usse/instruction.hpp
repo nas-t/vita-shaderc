@@ -65,6 +65,8 @@ struct Instruction {
     bool half = false;     // Sample, MovPair, wide Mad, Mul and Add: four 16-bit numbers in two words
     bool keep = false;     // wide with 16-bit numbers: the lanes that are not written hold something
     bool one = false;      // Dot with four lanes: the fourth word of b is 1, whatever the register holds
+    int clip = 0;          // Dot: 1 + number of the clip plane whose distance the result is. The hardware clips with
+                           // what such an instruction calculates, a value written to the output in another way does nothing
     bool gather = false;   // Sample: the four texels a filter would mix, one behind the other
     bool is_signed = false, inverted = false;
     bool helpers = true;   // also for pixels that only help with derivatives

@@ -101,7 +101,7 @@ void Generator::plan_outputs() {
                     // The result is written at the end.
                     x.value = map.of(s[0].i->ops[1]).at(size_t(s[0].word));
                     use.deferred.insert({s[0].i, s[0].word});
-                } else if (!fragment && !complicated.count(key.first)) in_place[key] = {Bank::Output, reg + c};
+                } else if (!fragment && o.kind != gxm::Output::Clip && !complicated.count(key.first)) in_place[key] = {Bank::Output, reg + c};
                 else x.value = Word::value(key.first, key.second);
             }
             finals.push_back(x);
@@ -110,6 +110,28 @@ void Generator::plan_outputs() {
     if (at > 60) throw Error("the program has too many outputs");
     out.output_words = fragment ? 0 : at;
     for (const Final& x : finals) use.finals.push_back(x.value);
+}
+
+int Generator::clip_plane(Reg r) const {
+    if (fragment || r.bank != Bank::Output) return 0;
+    for (size_t k = 0; k < out.interface.outputs.size(); ++k)
+        if (out.output_used[k] && out.interface.outputs[k].kind == gxm::Output::Clip && out.output_register[k] == r.n) return out.interface.outputs[k].location + 1;
+    return 0;
+}
+
+// The hardware would clip with the distance of an earlier program otherwise.
+void Generator::check_clip_planes() const {
+    if (fragment) return;
+    std::set<int> missing;
+    for (size_t k = 0; k < out.interface.outputs.size(); ++k)
+        if (out.output_used[k] && out.interface.outputs[k].kind == gxm::Output::Clip) missing.insert(out.output_register[k]);
+    for (const usse::Instruction& i : body)
+        for (int u : usse::effects(i).writes)
+            if (const int plane = u / 256 == int(Bank::Output) ? clip_plane({Bank::Output, u % 256}) : 0) {
+                if (i.op != Opcode::Dot || i.clip != plane || i.predicate) throw Error("internal error: distance to a clip plane");
+                missing.erase(u % 256);
+            }
+    if (!missing.empty()) throw Error("internal error: no distance to a clip plane");
 }
 
 void Generator::write_outputs() {
@@ -127,6 +149,14 @@ void Generator::write_outputs() {
                 if (in_place.count({o.variable[finals[k].component], o.word[finals[k].component]})) continue;
                 if (finals[k].value.kind != Word::Undefined) list.push_back({d, source(finals[k].value, Kind::Float)});
                 else if (o.kind == gxm::Output::Position) list.push_back({d, Src::number(0)});
+            }
+            if (o.kind == gxm::Output::Clip) {
+                // A dot product stands here already, everything else becomes one: x / 4 + x / 4 + x / 2
+                if (!out.output_used[output]) continue;
+                const Reg d{Bank::Output, out.output_register[output]};
+                const Src x = list.empty() ? Src::number(0) : list[0].second;
+                if (x.constant || x.r != d) e.dot(Vec(3, x), {Src::number(0.25f), Src::number(0.25f), Src::number(0.5f)}, &d, clip_plane(d));
+                continue;
             }
             e.parallel_move(list);
         }
@@ -652,6 +682,7 @@ void Generator::run() {
             const Instruction* d = map.definition(w.id);
             if (!d || d->op == spv::OpVariable || d->op == spv::OpPhi || d->op == spv::OpLoad || constant_code.count(d) || use.early.count(d)) continue;
             if (d->op >= spv::OpImageSampleImplicitLod && d->op <= spv::OpImageSampleProjDrefExplicitLod) continue;
+            if (out.interface.outputs[x.output].kind == gxm::Output::Clip && (d->op != spv::OpDot || map.of(d->ops[0]).size() < 3)) continue;
             wanted[{w.id, w.index}] = {Bank::Output, out.output_register[x.output] + x.component};
         }
     }
@@ -869,6 +900,7 @@ void Generator::finish() {
         usse::close_gaps(body);
         usse::drop_needless(body);
     }
+    check_clip_planes();
     for (std::vector<usse::Instruction>* c : {&constant_body, &body}) {
         const std::string problem = usse::validate(*c);
         if (!problem.empty()) throw Error("internal error: " + problem);
