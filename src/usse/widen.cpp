@@ -6,6 +6,7 @@
 // it joins neighbouring instructions with the same operation, keeps their
 // results in internal registers and writes them to their usual registers where
 // somebody needs them there. A piece only changes if it becomes shorter.
+#include <cstdint>
 #include <algorithm>
 #include <bitset>
 #include <cmath>
@@ -1099,7 +1100,7 @@ bool early_textures(std::vector<Instruction>& c, int most_registers) {
     return changed;
 }
 
-void widen(std::vector<Instruction>& c, const std::function<size_t(const std::vector<Instruction>&)>& steps) {
+void widen(std::vector<Instruction>& c, const std::function<size_t(const std::vector<Instruction>&)>& steps, size_t effort) {
     std::vector<Effects> e;
     for (const Instruction& i : c) e.push_back(effects(i));
     const std::vector<Live> behind = liveness(c, e);
@@ -1117,12 +1118,13 @@ void widen(std::vector<Instruction>& c, const std::function<size_t(const std::ve
         const std::vector<Instruction> renamed = rename_values(best, live_behind, fresh);
         const std::vector<Instruction> orders[6] = {best, gather_alike(best, 0, best.size()), gather_alike(renamed, 0, renamed.size()),
                                                     best, gather_alike(best, 0, best.size(), true), gather_alike(renamed, 0, renamed.size(), true)};
+        constexpr size_t Unrated = SIZE_MAX / 4, Refused = SIZE_MAX / 2;
         size_t length = 0; // of the shortest version, before the scheduler
-        std::set<size_t> seen; // versions that were rated already
+        std::set<uint64_t> seen; // versions that were rated already
         auto rated = [&](const std::vector<Instruction>& x) {
             if (!steps) return cost(x);
-            size_t h = x.size();
-            auto add = [&](int v) { h = h * 1099511628211u + size_t(v) + 7; };
+            uint64_t h = x.size(); // also where size_t has 32 bits
+            auto add = [&](int v) { h = h * 1099511628211u + uint64_t(int64_t(v)) + 7; };
             for (const Instruction& i : x) {
                 add(int(i.op) | i.mask << 8 | i.wide << 16);
                 add(i.d.n * 16 + int(i.d.bank));
@@ -1132,7 +1134,7 @@ void widen(std::vector<Instruction>& c, const std::function<size_t(const std::ve
                 }
                 add(i.sel[0] | i.sel[1] << 3 | i.sel[2] << 6 | i.sel[3] << 9);
             }
-            if (!seen.insert(h).second || (length && x.size() > length + 8)) return size_t(1) << 41;
+            if (!seen.insert(h).second || (length && x.size() > length + 8)) return Refused;
             if (!length || x.size() < length) length = x.size();
             return 4096 * steps(x) + cost(x);
         };
@@ -1155,11 +1157,11 @@ void widen(std::vector<Instruction>& c, const std::function<size_t(const std::ve
             std::vector<std::vector<int>> readers(2056);
             for (size_t k = 0; k < items.size(); ++k) for (int u : items[k].reads) readers[size_t(u)].push_back(int(k));
             // Steps on the way may still be longer than the best version of all.
-            size_t current = size_t(1) << 40;
+            size_t current = Unrated;
             auto attempt = [&]() {
                 bool better = false;
                 for (bool flips : {false, true}) {
-                    Machine m{order, items, readers, steps ? size_t(1) << 40 : current, {}, {}, 0, false, flips};
+                    Machine m{order, items, readers, steps ? Unrated : current, {}, {}, 0, false, flips};
                     m.run();
                     if (m.failed) continue;
                     const size_t now = rated(m.out);
@@ -1172,7 +1174,7 @@ void widen(std::vector<Instruction>& c, const std::function<size_t(const std::ve
             };
             if (!groups.empty()) attempt();
             // Leaves out what does not pay. Very long pieces get one round.
-            size_t tries = 400, pairs = 400;
+            size_t tries = effort, pairs = effort;
             for (bool again = groups.size() > 0; again;) {
                 again = false;
                 for (size_t g : groups) {

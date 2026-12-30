@@ -14,21 +14,22 @@ using vsc::Stage;
 
 namespace {
 
-// Every shader in three ways: as usual, without optimization, without scheduling
+// Every shader in four ways: as usual, without optimization, without scheduling, and as on the console
 void check(const char* group) {
     bool any = false;
     for (const test::Shader& s : test::shaders()) {
         if (s.group != group) continue;
         any = true;
-        for (int mode = 0; mode < 3; ++mode) {
+        for (int mode = 0; mode < 4; ++mode) {
             test::Run r;
             r.tolerance = s.tolerance;
             r.options.relaxed = s.relaxed;
             r.options.optimize = mode != 1;
             r.options.schedule = mode != 2;
+            r.options.quick = mode == 3;
             const std::string e = test::compare(s.source, s.stage, r);
             if (e.empty()) continue;
-            test::fail(s.name.c_str(), 0, (mode == 1 ? "without optimization: " : mode == 2 ? "without scheduling: " : "") + e);
+            test::fail(s.name.c_str(), 0, (mode == 1 ? "without optimization: " : mode == 2 ? "without scheduling: " : mode == 3 ? "quick: " : "") + e);
             break;
         }
     }

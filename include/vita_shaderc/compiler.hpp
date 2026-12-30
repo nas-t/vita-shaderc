@@ -28,6 +28,7 @@ struct Options {
     bool half = true;                      // textures write 16-bit colours straight to the output
     bool mediump = true;                   // mediump arithmetic with 16 bits
     bool schedule = true;                  // reorder instructions
+    bool quick = false;                    // one translation with a short search, for compiling on the console
 };
 
 struct Result {

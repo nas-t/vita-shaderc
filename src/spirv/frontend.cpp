@@ -1,7 +1,6 @@
 #include "vita_shaderc/spirv/frontend.hpp"
 
 #include <algorithm>
-#include <mutex>
 
 #include <SPIRV/GlslangToSpv.h>
 #include <glslang/Public/ResourceLimits.h>
@@ -37,8 +36,8 @@ void split_messages(const std::string& log, std::vector<std::string>& out) {
 }
 
 std::string macros(const Options& o) {
-    static std::once_flag once;
-    std::call_once(once, [] { glslang::InitializeProcess(); });
+    static const bool ready = glslang::InitializeProcess(); // std::call_once needs threads, which not every platform links
+    (void)ready;
     std::string r = "#define VITA 1\n";
     for (const std::string& d : o.defines) {
         const size_t eq = d.find('=');

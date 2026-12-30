@@ -28,7 +28,8 @@ bool texture_to_output(std::vector<Instruction>&);
 // Joins arithmetic with one and two numbers to instructions with up to four
 // (widen.cpp). Runs behind the others and in front of the scheduler.
 // steps: how long a straight piece is in the end. Then it tries more versions, also some that are longer at first.
-void widen(std::vector<Instruction>&, const std::function<size_t(const std::vector<Instruction>&)>& steps = {});
+// effort: how many versions it tries at most.
+void widen(std::vector<Instruction>&, const std::function<size_t(const std::vector<Instruction>&)>& steps = {}, size_t effort = 400);
 // Reads all textures of a straight piece first, into registers of their own, so
 // that they do not interrupt the arithmetic. Pays only together with widen().
 // Reads textures with 16-bit numbers and adds them up like that, if the colour

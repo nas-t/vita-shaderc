@@ -26,6 +26,7 @@ const char* const usage =
     "  --no-mediump     mediump is calculated with 32 bits\n"
     "  --no-wide        no arithmetic with more than two numbers at once\n"
     "  --no-schedule    keep the order of the instructions\n"
+    "  --quick          one translation with a short search, as the library for the console does it\n"
     "  --check A B      check if a vertex and a fragment program (.gxp) fit together\n";
 
 bool ends(const std::string& s, const char* e) {
@@ -78,6 +79,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-mediump") options.mediump = false;
         else if (a == "--no-wide") options.wide = false;
         else if (a == "--no-schedule") options.schedule = false;
+        else if (a == "--quick") options.quick = true;
         else if (a == "--check") check = true;
         else if (a[0] == '-' && a.size() > 1) { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
         else if (check && first.empty()) first = a;

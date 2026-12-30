@@ -63,6 +63,7 @@ void translate(Result& r, const Options& o, Target target) {
             if (way > 1 && (!o.mediump || !marked || filters)) continue;
             bool partners = true; // some numbers were put side by side, which does not always pay
             for (int time = 0; time < (partners ? 2 : 1); ++time) {
+                if (o.quick && !first) break;
                 bool now = !time;
                 try {
                     gxm::Metadata x = backend::translate(p, with, fold, fold ? &folds : nullptr, &now);

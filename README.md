@@ -45,6 +45,11 @@ Shaders for OpenGL ES 2.0 and WebGL (GLSL ES 1.00) work with the option `--es100
 Everything that the compiler cannot translate is an error with a message. A construct that is translated
 with a different meaning gives a warning (see `docs/spirv-support.md`).
 
+## On the console
+
+`vita/` builds the compiler as a library for the PS Vita, so that a program can translate shaders while it runs. See
+[vita/README.md](vita/README.md).
+
 ## Documentation
 
 - [architecture](docs/architecture.md)

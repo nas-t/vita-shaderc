@@ -773,7 +773,7 @@ void Generator::finish() {
     // Several versions of the program; the one that ends up shortest is taken.
     using Code = std::vector<usse::Instruction>;
     // Many orders only if this translation is not repeated
-    const int effort = options.schedule && options.optimize && options.wide && data_words() <= layout.data_words ? 200 : 0;
+    const int effort = options.schedule && options.optimize && options.wide && data_words() <= layout.data_words ? options.quick ? 20 : 200 : 0;
     Code half = body, best;
     bool texel_half = false;
     auto finished = [&](const Code& c, bool texel) {
@@ -833,9 +833,9 @@ void Generator::finish() {
         if (fragment && options.half && out.phases == 1 && usse::split_end(ways, e.new_label())) { version(ways); orders.push_back(ways); }
         for (const Code& from : orders) {
             Code wide = from;
-            usse::widen(wide);
+            usse::widen(wide, {}, options.quick ? 16 : 400);
             version(wide);
-            if (!effort) continue;
+            if (!effort || options.quick) continue;
             wide = from;
             usse::widen(wide, steps);
             version(wide);
@@ -843,7 +843,11 @@ void Generator::finish() {
     }
     if (effort) {
         const size_t shortest = usse::expense(best);
-        for (const auto& [length, raw, texel] : versions) if (length < shortest + 16) search(raw, texel);
+        for (const auto& [length, raw, texel] : versions) {
+            if (length >= shortest + (options.quick ? 1 : 16)) continue;
+            search(raw, texel);
+            if (options.quick) break;
+        }
     }
     body = best;
     if (options.optimize && options.half && fragment && out.phases == 1) {
