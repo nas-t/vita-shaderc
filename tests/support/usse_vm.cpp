@@ -179,6 +179,7 @@ struct Ins {
 void mods(Opnd& o, int m) { o.neg = m & 1; o.abs = m & 2; }
 int vecpred(int p) { static const int t[] = {0, 1, 2, 3, 5, 6, 8, 7}; return t[p]; }
 int shortpred(int p) { static const int t[] = {0, 1, 2, 5}; return t[p]; }
+int short_vecpred(int p) { static const int t[] = {0, 1, 5, 7}; return t[p]; } // mad and two operations in one, measured
 int fixmask(const Opnd& d, int mask, bool half) {
     if (d.bank == Bank::Internal) return mask;
     if (half) return ((mask & 1) ? 3 : 0) | ((mask & 4) ? 12 : 0);
@@ -197,7 +198,7 @@ Ins decode(uint64_t w, bool sec) {
     case 0: {
         const bool half = bits(w, 58, 1);
         i.op = Op::Mad;
-        i.pred = bits(w, 56, 2) % 3; // measured: 3 is not "not p0" here, it always runs
+        i.pred = short_vecpred(bits(w, 56, 2));
         i.d = dest_op(bits(w, 22, 6), db, false, true, 7, sec);
         i.s0 = src0_op(bits(w, 12, 6), b0, false, true, 7, sec);
         i.s1 = src_op(bits(w, 6, 6), b1, x1, true, 7, sec);
@@ -283,7 +284,7 @@ Ins decode(uint64_t w, bool sec) {
         i.op = Op::Dual;
         i.a = e1;
         i.b = e2;
-        i.pred = shortpred(bits(w, 56, 2));
+        i.pred = short_vecpred(bits(w, 56, 2));
         i.op2 = ops[e2];
         i.c = int(ops[e1]);
         i.n1 = counts[e1];
@@ -682,6 +683,7 @@ struct Runner {
     std::vector<std::vector<uint8_t>> memory;
     std::map<unsigned, unsigned> sampler_units; // SA register -> unit
     unsigned executed = 0;
+    bool each_lane = false, whole_registers = false; // the instruction has a predicate for each lane or register
 
     void fail(const std::string& s) { if (error.empty()) error = s; }
 
@@ -755,6 +757,8 @@ struct Runner {
         return o.neg ? -v : v;
     }
     void setraw(Machine& m, Opnd o, int c, int offset, uint32_t u) {
+        // Measured: every lane has its own predicate. Mad with 16 bits has one bit in its mask for each register, and one predicate, too.
+        if (each_lane && !m.pred[whole_registers && o.bank != Bank::Internal ? c & 2 : c]) return;
         resolve(m, o, offset);
         if (o.bank == Bank::Internal) {
             if (o.num + offset > 3) { fail("internal register out of range"); return; }
@@ -784,6 +788,7 @@ struct Runner {
         case 5: return !m.pred[0];
         case 6: return !m.pred[1];
         case 8: return !m.pred[2];
+        case 7: return true; // decided for each lane, see setraw
         default: fail("instance predicate is not modelled"); return true;
         }
     }
@@ -889,13 +894,9 @@ struct Runner {
             negative = r < 0;
         }
         tested = v;
-        if (zero == 0) {
-            if (!(i.b >> 4) || sign == 0) return true;
-            return sign == 1 ? negative : !negative;
-        }
-        // Measured on the console: bit 39 set: both tests must pass, clear: one is enough.
-        const bool first = !std::isnan(v) && (zero == 1 ? v == 0 : v != 0), second = !std::isnan(v) && (sign == 1 ? negative : !negative);
-        if (sign == 0) return first;
+        // Measured on the console: bit 39 set: both tests must pass, clear: one is enough. A test that is off passes.
+        // NaN is not zero, and it is neither negative nor not negative.
+        const bool first = zero == 0 || (zero == 1 ? v == 0 : v != 0), second = sign == 0 || (!std::isnan(v) && (sign == 1 ? negative : !negative));
         return i.b >> 4 ? first && second : first || second;
     }
     uint32_t load_word(uint32_t address) {
@@ -911,6 +912,12 @@ struct Runner {
     void exec(std::vector<Machine>& quad, unsigned lane, const Ins& i) {
         Machine& m = quad[lane];
         if (!passes(m, i.pred)) return;
+        each_lane = i.pred == 7 && i.word >> 59 < 6;
+        if (i.pred == 7 && !each_lane) {
+            if (i.op != Op::Mov) fail("a predicate for each lane is not modelled here");
+            if (!m.pred[0]) return; // measured for a copy of two registers
+        }
+        whole_registers = i.op == Op::Mad && i.word >> 59 == 0 && i.d.fmt == Fmt::F16;
         if (m.helper && (i.word >> 59) < 30 && (i.word >> 55 & 1)) return; // skipinv
         switch (i.op) {
         case Op::Nop: case Op::Wait: case Op::Emit: case Op::End: return;
@@ -1064,7 +1071,7 @@ struct Runner {
                     bool take = true;
                     if (i.op != Op::Mov) {
                         double v = is_float(i.s0.fmt) ? double(getf(m, i.s0, c, o0)) : double(geti(m, i.s0, c, o0));
-                        take = i.a == 0 ? v == 0 : i.a == 1 ? v != 0 : i.a == 2 ? std::signbit(v) : v <= 0; // measured: -0 counts as < 0
+                        take = i.a == 0 ? v == 0 : i.a == 1 ? v != 0 : i.a == 2 ? v < 0 : v <= 0; // measured: -0 is not < 0
                     }
                     const Opnd& s = take ? i.s1 : i.s2;
                     const int off = take ? o1 : o2;

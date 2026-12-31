@@ -629,11 +629,7 @@ Vec Emitter::select(const std::vector<Condition>& in, const Vec& xs0, const Vec&
     for (size_t k = 0; k < n; ++k) fits = fits && c[k].a.plain() && readable_first(c[k].a.r) && (c[k].a.r.n & 1) == (d[k].n & 1);
     Vec tested;
     for (const Condition& k : c) tested.push_back(k.a);
-    if (c[0].test == Test::Lt) {
-        // cmov takes -0 for a negative number; -0 + 0 is +0.
-        t = like(d);
-        add(tested, splat(0, n), &t);
-    } else if (fits) for (const Src& s : tested) t.push_back(s.r);
+    if (fits) for (const Src& s : tested) t.push_back(s.r);
     else {
         t = like(d);
         move(t, tested);

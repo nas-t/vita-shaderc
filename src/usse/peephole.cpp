@@ -626,7 +626,7 @@ void remove_short_branches(std::vector<Instruction>& c) {
         return k;
     };
     auto possible = [&](size_t from, size_t to, int p) {
-        for (size_t k = from; k < to; ++k) if (p == 5 && (c[k].op == Opcode::Mad || c[k].op == Opcode::Imad16)) return false; // measured: they do not know "not p0"
+        for (size_t k = from; k < to; ++k) if (p == 5 && c[k].op == Opcode::Imad16) return false; // not measured whether it knows "not p0"
         return true;
     };
     auto condition = [&](size_t from, size_t to, int p) { for (size_t k = from; k < to; ++k) c[k].predicate = p; };

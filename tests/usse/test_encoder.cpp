@@ -199,7 +199,7 @@ TEST(usse, "dot products and conditions") {
             Machine n = m;
             n.in[8] = 0x80000000u;
             n.in[9] = 0xbc003c00u;
-            const auto pick = [&](int lane) { static const bool taken[4][4] = {{true, true, false, false}, {false, false, true, true}, {false, true, false, true}, {true, true, false, true}}; return taken[int(t)][lane]; };
+            const auto pick = [&](int lane) { static const bool taken[4][4] = {{true, true, false, false}, {false, false, true, true}, {false, false, false, true}, {true, true, false, true}}; return taken[int(t)][lane]; };
             const std::vector<uint32_t> got = n.run({four});
             for (int l = 0; l < 4; ++l) CHECK_EQUAL(got[size_t(2 + l / 2)] >> 16 * (l % 2) & 0xffff, n.in[(pick(l) ? 4 : 6) + l / 2] >> 16 * (l % 2) & 0xffff);
             for (int inverted = 0; inverted < 2; ++inverted) for (int predicate : {1, 5}) {
@@ -328,7 +328,7 @@ TEST(usse, "every instruction under a condition") {
             t.test = Test::Eq;
             t.inverted = !yes;
             x.predicate = p;
-            if (p == 5 && (i.op == Opcode::Mad || i.op == Opcode::Imad16)) {
+            if (p == 5 && i.op == Opcode::Imad16) {
                 bool refused = false;
                 try { encode(std::vector<Instruction>{x}); } catch (const Error&) { refused = true; }
                 CHECK(refused);

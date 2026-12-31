@@ -138,9 +138,9 @@ uint64_t encode(const Instruction& i, int offset) {
     auto s1 = [&](const Reg& r) { return source_bank(r, sec, 30, 49); };
     auto s2 = [&](const Reg& r) { return source_bank(r, sec, 28, 48); };
     const uint64_t vector_pred = field(uint64_t(i.predicate < 5 ? i.predicate : i.predicate - 1), 56); // these count 4 = not p0
-    auto short_pred = [&]() { // only p0 and p1. Measured: 3 is not "not p0", the instruction then always runs
-        if (i.predicate > 2) throw Error("internal error: predicate");
-        return uint64_t(i.predicate);
+    auto short_pred = [&](bool mad) { // Two bits. Measured for mad: 1 = p0, 2 = not p0, 3 = each lane its own predicate
+        if (mad ? i.predicate != 0 && i.predicate != 1 && i.predicate != 5 : i.predicate > 2) throw Error("internal error: predicate");
+        return uint64_t(mad && i.predicate == 5 ? 2 : i.predicate);
     };
     uint64_t w = 0;
     if (i.op == Opcode::Dual) { // has no mark against a change of the thread, and needs none
@@ -153,7 +153,7 @@ uint64_t encode(const Instruction& i, int offset) {
     case Opcode::Mad:
         if (a.neg || a.lanes == Lanes::YX || b.lanes == Lanes::YX || c.lanes == Lanes::YX) throw Error("internal error: operand of mad");
         if (a.r.bank != Bank::Temp && a.r.bank != Bank::Internal && a.r.bank != Bank::Primary && !(sec && a.r.bank == Bank::Secondary)) throw Error("internal error: first operand of mad");
-        w = skip | field(short_pred(), 56) | field(standard(a.lanes) >> 2, 53) | field(a.abs, 50) | field(standard(c.lanes), 45) | field(standard(b.lanes) >> 2, 44)
+        w = skip | field(short_pred(true), 56) | field(standard(a.lanes) >> 2, 53) | field(a.abs, 50) | field(standard(c.lanes), 45) | field(standard(b.lanes) >> 2, 44)
             | field(i.mask, 39) | field(modifiers(b), 37) | field(modifiers(c), 35) | dest_bank(i.d) | field(pair6(i.d), 22) | field(standard(b.lanes) & 3, 20)
             | field(standard(a.lanes) & 3, 18) | field(pair6(a.r), 12) | field(pair6(b.r), 6) | pair6(c.r) | field(first_bank(a.r), 34) | s1(b.r) | s2(c.r);
         break;
@@ -205,7 +205,7 @@ uint64_t encode(const Instruction& i, int offset) {
             | field(first_bank(a.r), 34) | dest_bank(i.d) | field(single7(i.d), 21) | field(single7(a.r), 14) | field(single7(b.r), 7) | single7(c.r) | s1(b.r) | s2(c.r);
         break;
     case Opcode::Imad16:
-        w = top(21) | skip | field(short_pred(), 57) | field(2, 38) | field(first_bank(a.r), 34) | dest_bank(i.d) | field(single7(i.d), 21) | field(single7(a.r), 14)
+        w = top(21) | skip | field(short_pred(false), 57) | field(2, 38) | field(first_bank(a.r), 34) | dest_bank(i.d) | field(single7(i.d), 21) | field(single7(a.r), 14)
             | field(single7(b.r), 7) | single7(c.r) | s1(b.r) | s2(c.r);
         break;
     case Opcode::Unpack: {

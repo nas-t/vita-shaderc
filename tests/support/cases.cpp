@@ -94,6 +94,10 @@ layout(std140, binding = 0) uniform Bones { mat4 bones[4]; vec4 color[4]; };
         fragment(e, std::string("o = ") + e + ";");
     group = "branches";
     {
+    // Multiply and add on both ways, short enough for instructions under a condition
+    fragment("mad on both ways", "vec2 c; if (b.x > 0.3) c = a.xy * b.zw + a.xy; else c = a.yx * b.xy + a.zw; o = vec4(c, a.z, 1.0);");
+    fragment("mad on the other way", "vec2 c = a.xy; if (b.x > 0.3) c = b.zw; else c = a.yx * b.xy + a.zw; o = vec4(c, a.zw);");
+    fragment("mad with 16 bits on both ways", "mediump vec4 m = a, n = b, c; if (b.x > 0.3) c = m * n + m; else c = m.wzyx * n + n; o = c;", 1e-2f);
     fragment("if", "o = a; if (a.x > 0.0) { o = sin(b); o.x += texture(tex, o.xy).x; } o.y += 1.0;", 5e-3f);
     fragment("if and else", "if (a.x > b.x) o = texture(tex, a.yx * 2.0) * a; else { o = b; for (int n = 0; n < i.x + 9; ++n) o = o * 0.5 + a; }");
     fragment("nested", "o = vec4(0); if (a.x > 0.0) { if (b.x > 0.0) o = texture(tex, b.yx); else o = texture(tex3, a.zw); o += a; } else if (a.y > 0.0) o = textureLod(tex, a.zw, 1.25); o.w = 1.0;");

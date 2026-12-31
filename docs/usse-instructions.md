@@ -26,8 +26,8 @@ All others have 32 bits. Most float instructions work on pairs that start at an 
 
 ## Measured facts
 
-- **Cmov:** `< 0` looks at the sign bit only, so -0 counts as negative.
-  So `a < b ? x : y` is calculated as `b - a <= 0 ? y : x`, which treats both zeros alike. If one of them is
+- **Cmov:** `< 0` is a comparison, so -0 is not negative (the sign test of Test looks at the sign bit), and NaN is neither
+  `< 0` nor `<= 0`. `a < b ? x : y` is calculated as `b - a <= 0 ? y : x`, which treats both zeros alike. If one of them is
   NaN, the result is x.
   With 16-bit numbers (4 in the field at bit 40) it chooses four of them, and each lane tests its own.
 - **Dot:** the number of the lanes of the internal operand can be 15 with four lanes: x, y, z and the number 1. An internal
@@ -94,8 +94,12 @@ All others have 32 bits. Most float instructions work on pairs that start at an 
   temporaries in the first of its two phases stopped the GPU. Others with 16-bit texels and at most two temporaries
   run, as those of Sony's compiler do. The reason is not proven; the compiler moves the texture behind the discard
   where the condition does not need it.
-- **Conditions:** `mad.f32` knows p0 and p1, but not "not p0": with 3 in its field it always runs. The other vector
-  instructions (`mul`, `add`, `frc`, `min`, `max`, `dp`) count 4 = not p0, all the rest 5 = not p0.
+- **Conditions:** `mad` in its short form and two instructions in one word have two bits: 1 = p0, 2 = not p0, 3 = each lane has
+  its own predicate. There is no way to name p1. The other vector instructions (`mul`, `add`, `frc`, `min`, `max`, `dp`, `mad` with
+  four lanes) count 4 = not p0 and 7 = each lane its own, all the rest 5 = not p0.
+- **Each lane its own predicate:** x is written if p0 is set, y if p1, z if p2, w if p3. The short `mad` with 16 bits has one bit in its
+  mask for each register, and one predicate, too: p0 for the first register, p2 for the second. A copy of two registers with 7 follows
+  p0 alone. The compiler does not use this.
 - **Program flag 0x2** marks programs whose instances take different ways. An implicit texture read in a loop of a
   program with this flag hangs the GPU, too.
 
