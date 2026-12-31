@@ -14,6 +14,12 @@ const Texture* Uniforms::texture(Id v) const {
     return nullptr;
 }
 
+// The frontend puts uniforms outside of blocks into this one. A block of the
+// shader may have the same name, but not this binding.
+bool is_plain_uniforms(const spirv::Module& m, Id variable) {
+    return m.name(m.pointee(variable)) == "defaultUniforms" && m.decoration(variable, spv::DecorationBinding, default_buffer) == default_buffer;
+}
+
 Uniforms map_uniforms(const spirv::Module& m) {
     using spirv::Type;
     Uniforms u;
@@ -37,7 +43,7 @@ Uniforms map_uniforms(const spirv::Module& m) {
         if (m.has(type, spv::DecorationBufferBlock)) throw Error("not supported: " + what + " is a storage buffer");
         const Type& t = m.type(type);
         if (t.kind != Type::Struct) throw Error("not supported: " + what + " is an array of uniform blocks");
-        const bool main = storage == spv::StorageClassPushConstant || m.name(type) == "defaultUniforms";
+        const bool main = storage == spv::StorageClassPushConstant || is_plain_uniforms(m, v.id);
         Buffer b;
         b.variable = v.id;
         b.number = main ? default_buffer : binding;

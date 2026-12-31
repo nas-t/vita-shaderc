@@ -29,6 +29,10 @@ struct Parameter {
     int32_t resource;
 };
 
+bool is_used(const Metadata& m, const Buffer& b) {
+    return (b.number == default_buffer && m.register_words > 0) || std::count(m.buffers.begin(), m.buffers.end(), b.number) != 0;
+}
+
 std::vector<Parameter> parameters(const Metadata& m) {
     std::vector<Parameter> r;
     if (m.stage == Stage::Vertex)
@@ -39,8 +43,7 @@ std::vector<Parameter> parameters(const Metadata& m) {
         }
     uint32_t blocks = 0;
     for (const Buffer& b : m.uniforms.buffers) {
-        const bool used = b.number == default_buffer ? m.register_words > 0 || std::count(m.buffers.begin(), m.buffers.end(), b.number) : std::count(m.buffers.begin(), m.buffers.end(), b.number) != 0;
-        if (!used) continue;
+        if (!is_used(m, b)) continue;
         for (const Uniform& u : m.uniforms.members)
             if (u.buffer == b.number) r.push_back({u.name, UniformValue, uint32_t(u.type), uint32_t(u.components), uint32_t(u.buffer), 0, 0, uint32_t(u.elements), u.word});
         // A buffer follows its members.
@@ -167,10 +170,10 @@ std::vector<uint8_t> write(const Metadata& m) {
     w.set16(Temporaries, uint32_t(m.temporaries));
     w.set16(Phases, uint32_t(m.phases));
     w.set32(DataWords, uint32_t(m.data_words));
-    // The whole default buffer, also the part that stays in memory
-    uint32_t default_words = uint32_t(m.register_words);
-    if (std::count(m.buffers.begin(), m.buffers.end(), default_buffer))
-        for (const Buffer& b : m.uniforms.buffers) if (b.number == default_buffer) default_words = std::max(default_words, uint32_t(b.words));
+    // GXM reserves this much memory. It has room for all uniforms in the table, also
+    // for those that the program does not read; the container says what goes to registers.
+    uint32_t default_words = 0;
+    for (const Buffer& b : m.uniforms.buffers) if (b.number == default_buffer && is_used(m, b)) default_words = uint32_t(b.words);
     w.set32(DefaultWords, default_words);
     w.set32(CompilerVersion, 0x33a90);
 
@@ -259,6 +262,9 @@ std::string validate(const std::vector<uint8_t>& d) {
         if (at % 4) return std::string("the table of the ") + t.what + " is not aligned";
     }
     if (!u32(PrimaryCount)) return "there is no code";
+    const size_t varyings = Varyings + u32(Varyings), head = u32(Flags) & Fragment ? 20 : 32;
+    if (varyings < HeaderSize || varyings + head > d.size() || (u32(Flags) & Fragment && varyings + head + 16 * u16(varyings + 12) > d.size())) return "the table of the varyings is outside of the file";
+    if (varyings % 4) return "the table of the varyings is not aligned";
     for (size_t k = 0; k < u32(ParameterCount); ++k) {
         const size_t at = Parameters + u32(Parameters) + k * parameter_size, name = at + u32(at);
         if (name >= d.size() || std::find(d.begin() + long(name), d.end(), 0) == d.end()) return "the name of a parameter is outside of the file";

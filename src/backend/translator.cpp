@@ -237,7 +237,7 @@ void Generator::find_early_textures() {
 // A colour that comes straight from the only texture needs no instruction:
 // the hardware can write it to the output register with 16 bits.
 void Generator::find_color_in_place() {
-    if (!options.optimize || early_textures.size() != 1 || out.writes_depth) return;
+    if (!options.optimize || !options.half || early_textures.size() != 1 || out.writes_depth) return;
     for (const spirv::Block& b : f.blocks) for (const Instruction& i : b.code) if (i.op == spv::OpKill) return;
     int same = 0;
     for (const Final& x : finals) {
@@ -275,7 +275,6 @@ void Generator::place_inputs() {
         std::vector<char> done(early_textures.size());
         auto relaxed_early = [&](size_t t) { for (const Instruction* i : early_textures[t].users) if (use.needed(*i)) return relaxed_texels.count(i->id) != 0; return false; };
         auto texture = [&](size_t t) {
-            done[t] = 1;
             if (relaxed_early(t)) {
                 int end = -1;
                 for (const Instruction* i : early_textures[t].users) if (use.needed(*i)) { half_places[i->id] = {Bank::Primary, reg}; end = std::max(end, last_use(i->id)); }
@@ -303,43 +302,58 @@ void Generator::place_inputs() {
         auto needed = [&](const EarlyTexture& t) { for (const Instruction* i : t.users) if (use.needed(*i)) return true; return false; };
         for (size_t t = 0; t < early_textures.size(); ++t) if (!needed(early_textures[t])) done[t] = 1;
         for (size_t k = 0; k < in.size(); ++k) color_in_place = color_in_place && !out.input_components[k];
+        // Which texture each input reads in the same entry: first one with these coordinates
+        std::vector<size_t> inputs;
+        std::vector<int> with(in.size(), -1);
         for (size_t k = 0; k < in.size(); ++k) {
             if (!out.input_components[k] || in[k].kind == gxm::Input::FrontFacing) continue;
             if (in[k].kind == gxm::Input::Location && in[k].integer) throw Error("not supported: integer inputs of fragment shaders ('" + in[k].name + "')");
+            inputs.push_back(k);
+            for (size_t t = 0; t < early_textures.size() && with[k] < 0; ++t)
+                if (!done[t] && early_textures[t].coordinates == int(k) && int(t) != half_early) { with[k] = int(t); done[t] = 1; }
+        }
+        // The others go to the inputs that are free. The last one must stay the last in
+        // the registers: only there it can still change to 16 bits (usse::half_sums).
+        auto special = [&](size_t k) { return in[k].centroid || in[k].kind == gxm::Input::PointCoord; }; // not measured next to another input
+        std::vector<size_t> free;
+        for (size_t k : inputs) if (with[k] < 0 && !special(k)) free.push_back(k);
+        std::vector<int> rest, alone;
+        for (size_t t = 0; t < early_textures.size(); ++t)
+            if (!done[t] && int(t) != half_early) (special(size_t(early_textures[t].coordinates)) ? alone : rest).push_back(int(t));
+        if (half_early >= 0 && !done[size_t(half_early)]) {
+            const bool at_end = alone.empty() && free.size() > rest.size() && free.back() == inputs.back() && !special(size_t(early_textures[size_t(half_early)].coordinates));
+            (at_end ? rest : alone).push_back(half_early);
+        }
+        size_t pairs = std::min(free.size(), rest.size());
+        // One texture with the last input keeps the inputs together, in front of the textures.
+        const bool at_last = !free.empty() && free.back() == inputs.back();
+        spread = pairs > 1 || (pairs && !at_last);
+        if (spread && !layout.spread) pairs = at_last;
+        for (size_t n = 0; n < pairs; ++n) with[free[free.size() - pairs + n]] = rest[n];
+        rest.erase(rest.begin(), rest.begin() + long(pairs));
+        rest.insert(rest.end(), alone.begin(), alone.end());
+        auto attach = [&](gxm::Iterator& it, size_t t) {
+            it.unit = early_textures[t].unit;
+            it.coordinates = early_textures[t].coordinates;
+            it.cube = early_textures[t].cube;
+            it.half = color_in_place || int(t) == half_early || relaxed_early(t);
+            texture(t);
+        };
+        for (size_t n = 0; n < inputs.size(); ++n) {
+            const size_t k = inputs[n];
             gxm::Iterator it;
             it.input = int(k);
             // Two and more words start at an even register, else the hardware
             // overwrites the one in front of them. So odd sizes only stay at the end.
             it.components = out.input_components[k];
-            bool more = false;
-            for (size_t q = k + 1; q < in.size(); ++q) more |= out.input_components[q] && in[q].kind != gxm::Input::FrontFacing;
-            for (char d : done) more |= !d;
-            if (more) it.components = (it.components + 1) & ~1;
+            if (n + 1 < inputs.size() || with[k] >= 0 || !rest.empty()) it.components = (it.components + 1) & ~1;
             place(k, it.components);
-            for (size_t t = 0; t < early_textures.size(); ++t) {
-                if (done[t] || early_textures[t].coordinates != int(k) || int(t) == half_early) continue;
-                it.unit = early_textures[t].unit;
-                it.coordinates = int(k);
-                it.cube = early_textures[t].cube;
-                it.half = relaxed_early(t);
-                texture(t);
-                break;
-            }
+            if (with[k] >= 0) attach(it, size_t(with[k]));
             out.iterators.push_back(it);
         }
-        // One with 16 bits comes last.
-        std::vector<size_t> rest;
-        for (size_t t = 0; t < early_textures.size(); ++t) if (int(t) != half_early) rest.push_back(t);
-        if (half_early >= 0) rest.push_back(size_t(half_early));
-        for (size_t t : rest) {
-            if (done[t]) continue;
-            gxm::Iterator it;
-            it.unit = early_textures[t].unit;
-            it.coordinates = early_textures[t].coordinates;
-            it.cube = early_textures[t].cube;
-            it.half = color_in_place || int(t) == half_early || relaxed_early(t);
-            out.iterators.push_back(it);
-            texture(t);
+        for (int t : rest) {
+            out.iterators.push_back({});
+            attach(out.iterators.back(), size_t(t));
         }
     }
     if (!out.iterators.empty() && out.iterators.back().unit >= 0 && !out.iterators.back().half) last_texture = reg - 4;
@@ -936,7 +950,7 @@ void Generator::finish() {
     out.samplers = e.data.samplers;
 }
 
-gxm::Metadata translate(const Module& m, const Options& o, bool fold, bool* folds, bool* partners) {
+gxm::Metadata translate(const Module& m, const Options& o, bool fold, bool* folds, bool* partners, bool* spread) {
     const std::vector<std::string> bad = spirv::unsupported(m);
     if (!bad.empty()) {
         std::string all;
@@ -954,6 +968,7 @@ gxm::Metadata translate(const Module& m, const Options& o, bool fold, bool* fold
             l.join_loads = attempt < 1;
             l.half_values = attempt < 1;
             l.partners = attempt < 1 && (!partners || *partners);
+            l.spread = !spread || *spread;
             if (attempt == 3) l.early_textures = 0;
             for (int round = 0; round < 12; ++round) {
                 Generator g(m, o, l);
@@ -961,6 +976,7 @@ gxm::Metadata translate(const Module& m, const Options& o, bool fold, bool* fold
                     g.run();
                     if (folds) *folds = g.folds();
                     if (partners) *partners = g.has_partners();
+                    if (spread) *spread = g.has_spread();
                     if (g.data_words() <= l.data_words) return std::move(g.out);
                 } catch (const usse::OutOfRegisters& e) {
                     reason = e.what;

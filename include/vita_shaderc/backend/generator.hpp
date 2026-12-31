@@ -21,6 +21,7 @@ struct Layout {
     bool half_values = true;     // filters with 16 bits, see half_values.cpp
     bool partners = true;        // numbers that form a vector later lie side by side
     bool join_loads = true;      // neighbours in a uniform buffer arrive together
+    bool spread = true;          // early textures between the inputs, if that saves iterators
     int data_words = 0;        // constants, addresses and samplers
     bool hoist = true;         // work on uniforms goes to the secondary program
     bool hoist_loads = true;
@@ -35,6 +36,7 @@ public:
     int data_words() const { return e.data.used; }
     bool folds() const { return map.folds; }
     bool has_partners() const { return !partners.empty(); }
+    bool has_spread() const { return spread; }
 
 private:
     enum class Kind : uint8_t { Float, Int, Bool };
@@ -64,6 +66,7 @@ private:
     std::map<std::pair<Id, int>, Reg> wanted;    // results that belong into an output
     std::vector<std::pair<int, Id>> variables;   // that change, and where they start
     Vec color;                                   // while the last phase is not reached
+    bool spread = false;                         // see Layout
     bool color_in_place = false;                 // the texture unit writes the output
     Reg depth;
     int end_label = 0;

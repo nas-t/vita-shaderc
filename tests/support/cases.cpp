@@ -147,6 +147,10 @@ layout(std140, binding = 0) uniform Bones { mat4 bones[4]; vec4 color[4]; };
                           "textureGrad(tex, uv, vec2(0.0, 0.1), vec2(0.0, 0.7))", "textureGrad(tex, a.xy, vec2(b.x * 0.001, 0.17), vec2(0.0))", "textureGather(soft, uv)", "textureGather(soft, a.xy, 1)", "textureGather(soft, uv.yx * 3.0, 2)",
                           "textureGather(soft, a.zw, 3).wzyx", "textureGather(soft, uv, 0) - textureGather(soft, uv, 1)"})
         fragment(e, std::string("o = ") + e + ";", 5e-3f);
+    // One entry of the varyings has an input for the program and a texture with another one
+    for (const char* e : {"texture(tex, uv) * a", "texture(tex, uv) * b.x", "vec4(texture(tex, uv).xyz * a.xyz, 1.0)", "texture(tex, uv) * a + texture(tex3, uv) * b", "texture(tex, uv) * a + texture(tex3, uv)",
+                          "texture(cube, a.xyz) * b", "texture(cube, a.xyz) * b.x + texture(tex, uv) * uv.x", "texture(tex, uv) * gl_FragCoord.x * 0.1", "texture(tex, a.xy) * uv.y + texture(tex3, uv)", "texture(tex, uv) * vec4(a.xyz, b.y)"})
+        fragment(std::string("one entry: ") + e, std::string("o = ") + e + ";", 5e-3f);
 }
     group = "derivatives and built-in inputs";
     {

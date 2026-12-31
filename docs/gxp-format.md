@@ -18,7 +18,7 @@ Little endian, version 1.5. Offsets count from the field that holds them. Names 
 | 0x3c, 0x40 | primary program: count, offset |
 | 0x44, 0x48, 0x4c | secondary program: count, offset, end |
 | 0x5c | words of container 19 |
-| 0x64 | words of the default uniform buffer, also the part that stays in memory |
+| 0x64 | words of the default uniform buffer. GXM reserves this much, so all uniforms in the table must fit, also those in memory or without a use |
 | 0x70, 0x74 | literals: count, offset |
 | 0x78, 0x7c | uniform buffers in memory: count, offset |
 | 0x80, 0x84 | sampler words: count, offset |
@@ -40,7 +40,9 @@ Little endian, version 1.5. Offsets count from the field that holds them. Names 
   19 holds addresses, literals and sampler data.
 - **Uniform buffer** (8 bytes): number, word in container 19 with the address, base offset.
 - **Sampler** (4 bytes): unit * 4 + word, word in container 19.
-- **Iterator** (16 bytes, fragment programs): attribute, texture unit, size, format.
+- **Iterator** (16 bytes, fragment programs): attribute, texture unit, size, format. Bits 12 to 15 of the attribute word are
+  the input for the program, bits 0 to 3 the input with the coordinates of a texture, 15 means none. Both may differ. The
+  words of the input come first in the registers, then those of the texture.
 
 Programs with more than one phase store the index of the last phase behind the secondary program.
 

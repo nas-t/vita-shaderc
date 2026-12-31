@@ -1,6 +1,8 @@
 #include "vita_shaderc/compiler.hpp"
 
 #include <algorithm>
+#include <functional>
+#include <tuple>
 
 #include <spirv-tools/libspirv.hpp>
 
@@ -34,6 +36,12 @@ void translate(Result& r, const Options& o, Target target) {
     std::string problem_of_first;
     enum { None, Simple, Factors };
     std::vector<std::vector<uint32_t>> known; // else a translation would come out the same again
+    // Fewer iterators are worth nothing if the program becomes longer.
+    auto better = [&](const gxm::Metadata& x) {
+        if (first || cost(x) != cost(program)) return first || cost(x) < cost(program);
+        return std::tuple(x.primary.size(), x.secondary.size(), x.iterators.size()) < std::tuple(program.primary.size(), program.secondary.size(), program.iterators.size());
+    };
+    std::function<void()> other_order; // the best one again with textures between the inputs, for fewer iterators
     for (int variant = 0; variant < 24; ++variant) {
         const int algebra = Factors - variant % 6 / 2;
         const bool filters = variant % 12 >= 6, limits = variant >= 12;
@@ -64,10 +72,21 @@ void translate(Result& r, const Options& o, Target target) {
             bool partners = true; // some numbers were put side by side, which does not always pay
             for (int time = 0; time < (partners ? 2 : 1); ++time) {
                 if (o.quick && !first) break;
-                bool now = !time;
+                bool now = !time, spread = o.quick;
+                const bool side = now;
                 try {
-                    gxm::Metadata x = backend::translate(p, with, fold, fold ? &folds : nullptr, &now);
-                    if (first || cost(x) < cost(program) || (cost(x) == cost(program) && std::pair(x.primary.size(), x.secondary.size()) < std::pair(program.primary.size(), program.secondary.size()))) program = std::move(x);
+                    gxm::Metadata x = backend::translate(p, with, fold, fold ? &folds : nullptr, &now, &spread);
+                    if (better(x)) {
+                        program = std::move(x);
+                        other_order = nullptr;
+                        if (spread && !o.quick) other_order = [&better, &program, p, with, fold, side] {
+                            bool numbers = side, between = true;
+                            try {
+                                gxm::Metadata y = backend::translate(p, with, fold, nullptr, &numbers, &between);
+                                if (better(y)) program = std::move(y);
+                            } catch (const Error&) {} // the first one is there
+                        };
+                    }
                     first = false;
                 } catch (const Error& e) { problem_of_first = e.what(); }
                 if (!time) partners = now;
@@ -75,6 +94,7 @@ void translate(Result& r, const Options& o, Target target) {
         }
     }
     if (first) throw Error(problem_of_first);
+    if (other_order) other_order();
     for (const std::string& w : program.warnings) r.messages.push_back("warning: " + o.name + ": " + w);
     r.gxp = gxp::write(program);
     const std::string problem = gxp::validate(r.gxp);

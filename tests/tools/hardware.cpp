@@ -152,7 +152,7 @@ int main(int argc, char** argv) {
         const std::string name = s.group + "/" + s.name;
         bool wanted = argc == 3;
         for (int k = 3; k < argc; ++k) wanted |= name.find(argv[k]) != std::string::npos;
-        // Points and clipping need other geometry.
+        // Points need other geometry.
         for (const char* t : {"gl_PointCoord", "gl_PointSize"}) wanted &= s.source.find(t) == std::string::npos;
         if (!wanted) continue;
         const Result original = compile(s.source, s.stage, name, s.relaxed);
@@ -309,11 +309,14 @@ int main(int argc, char** argv) {
                     if (column < 0) continue;
                     const int x = q.first + column, y = q.second;
                     const float w1 = (float(x) + 0.5f) / (2 * size), w2 = (float(y) + 0.5f) / (2 * size);
-                    for (int c = 0; c < o.components; ++c) {
+                    auto between = [&](const gxm::Output& a, int c) {
                         float v[3];
-                        for (int t = 0; t < 3; ++t) v[t] = as_float(r[t].outputs.at(o.variable[c]).at(size_t(o.word[c])));
-                        compare(x, y, c, v[0] * (1 - w1 - w2) + v[1] * w1 + v[2] * w2, pixel(x, y, c), column ? "varying" : "position");
-                    }
+                        for (int t = 0; t < 3; ++t) v[t] = as_float(r[t].outputs.at(a.variable[c]).at(size_t(a.word[c])));
+                        return v[0] * (1 - w1 - w2) + v[1] * w1 + v[2] * w2;
+                    };
+                    bool clipped = false; // the pixel keeps the colour of the empty picture
+                    for (const gxm::Output& a : s.interface.outputs) clipped |= a.kind == gxm::Output::Clip && between(a, 0) < 0;
+                    for (int c = 0; c < o.components; ++c) compare(x, y, c, clipped ? -5 : between(o, c), pixel(x, y, c), column ? "varying" : "position");
                 }
         }
         if (wrong) { ++bad; std::printf("FAIL %s: %d of %d values, %s\n", name.c_str(), wrong, checked, first.c_str()); }

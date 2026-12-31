@@ -60,7 +60,8 @@ struct Lane {
             std::vector<int> at;
             if (p.row_element && m.type(p.type).kind == Type::Vector) for (int k = 0; k < m.type(p.type).count; ++k) at.push_back(p.offset + k * p.stride);
             else layout(p.type, p.offset, p.stride, p.row, at);
-            const int number = storage(p.variable) == spv::StorageClassPushConstant || m.name(m.pointee(p.variable)) == "defaultUniforms" ? 14 : m.decoration(p.variable, spv::DecorationBinding, 0);
+            // Plain uniforms already have binding 14.
+            const int number = storage(p.variable) == spv::StorageClassPushConstant ? 14 : m.decoration(p.variable, spv::DecorationBinding, 0);
             for (int a : at) r.push_back(in.uniform(number, a));
             return r;
         }

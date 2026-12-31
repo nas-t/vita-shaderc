@@ -92,7 +92,10 @@ work to the secondary program, and at last without early textures.
 
 ## Fragment programs
 
-- Textures whose coordinates are unchanged inputs are read by the iterators before the program starts.
+- Textures whose coordinates are unchanged inputs are read by the iterators before the program starts. An iterator with
+  an input for the program takes one of them as well, also with coordinates from another input (`place_inputs`). That
+  made small programs up to 25 % faster and left long ones as they were. It can change the order of the registers, so
+  it is only used where the program does not become longer; with `--quick` always.
 - `discard` and `gl_FragDepth` need two phases: the first ends with `kill` or `depthf`, the second writes the
   colour. p1 says if the pixel stays.
 - In blocks that not all pixels of a quad run, `texture()` cannot find its level: the hardware would wait for

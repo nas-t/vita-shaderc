@@ -10,6 +10,7 @@ namespace vsc::backend {
 // fold: words of vectors that are constant are calculated here. Usually shorter, but
 // the rest of the vector may no longer fit into one instruction.
 // folds: whether there were such words.
-gxm::Metadata translate(const spirv::Module&, const Options&, bool fold, bool* folds = nullptr, bool* partners = nullptr);
+// `spread` allows early textures between the inputs and says afterwards if that matters.
+gxm::Metadata translate(const spirv::Module&, const Options&, bool fold, bool* folds = nullptr, bool* partners = nullptr, bool* spread = nullptr);
 
 } // namespace vsc::backend

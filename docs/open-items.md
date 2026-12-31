@@ -1,18 +1,15 @@
 # Open items
 
-State: 2026-12-30, commit `309a827`. Remove an item when it is done; the reasons are then in the commit.
+State: 2026-12-31. Remove an item when it is done; the reasons are then in the commit.
 
 ## Faults and risks
 
 - **GPU hangs.** A texture with automatic level behind a branch, in a program that also discards pixels or writes the depth, can stop the
   GPU. The cause is not known, the compiler only warns. Finding it means provoking hangs on a console: only with the owner's consent.
-- **Unused uniforms.** They are listed in the GXP, but the ones at the end lie behind the size of the default uniform buffer that the
-  file names. A program that writes them damages its memory. Either count them or leave them out.
 
 ## Still to be tested
 
-- All jobs of `hardware-tests` on a console with the present state. The last full run (1264 jobs, all right) was with `e1bd07c`.
-  After that came `--quick` and the clip planes. The clip planes were tested on the console with vitaGL2.
+- `centroid` inputs and `gl_PointCoord` in one iterator with another input. The compiler keeps them apart.
 - Vertex and fragment programs of different compilers in one pair.
 - Visual Studio, and GLSL ES 3.10 without `--es100`.
 
