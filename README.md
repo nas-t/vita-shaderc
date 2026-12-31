@@ -1,6 +1,14 @@
 # vita-shaderc
 
-A native shader compiler for the PlayStation Vita. It translates GLSL 450 (or SPIR-V 1.0) into GXP
+**How far can vibe coding go?** This project is an experiment to find out. The PlayStation Vita has a wonderful homebrew scene, but one
+piece of its open source toolbox was still missing: a finished shader compiler. Games that compile shaders on the console had to rely on
+Sony's own.
+
+So we tried to fill the gap. A human brought the idea, the console and a lot of patience for restarting it. An AI wrote the code. And the
+GPU, a chip from 2011 with strong opinions, had the last word on every instruction. We got further than we expected, and only because
+others had explored this machine long before us. They are named in the [Credits](#credits).
+
+vita-shaderc is a native shader compiler for the PlayStation Vita. It translates GLSL 450 (or SPIR-V 1.0) into GXP
 files that `sceGxm` loads directly. It runs on the PC and, as a library, on the console itself. It needs
 no part of the official SDK, also not `libshacccg.suprx`.
 
@@ -102,3 +110,25 @@ describes the list.
 
 With VitaDbg (branch gpu-debugging, firmware 3.60) a program that hangs the GPU ends only the app: set `VITADBG` to its
 folder and `VITASDK` to an SDK with GDB before `run.py`.
+
+## Credits
+
+The most important first:
+
+1. The [Vita3K](https://github.com/Vita3K/Vita3K) team. Their emulator is the best open description of GXP files and USSE instructions.
+   Only facts were taken from it, no code.
+2. The Khronos Group and the authors of [glslang](https://github.com/KhronosGroup/glslang),
+   [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools) and [SPIRV-Headers](https://github.com/KhronosGroup/SPIRV-Headers). They
+   are the front end of this compiler.
+3. The authors of the [HENkaku wiki](https://wiki.henkaku.xyz/vita/SGX543) and motoharu-gosuto with
+   [psvgxp](https://github.com/motoharu-gosuto/psvgxp), who took the instructions of the GPU apart and wrote down what they found.
+4. The [VitaSDK](https://vitasdk.org) team for the toolchain and the headers. Without them nothing here would run on the console.
+5. Francisco José García García (frangarcj) for [open-shacccg](https://github.com/frangarcj/open-shacccg), an open compiler for Cg. The work
+   on this project began with it.
+6. Rinnegatamante for [vitaGL](https://github.com/Rinnegatamante/vitaGL) and [vitaShaRK](https://github.com/Rinnegatamante/vitaShaRK), which
+   showed what games need from a shader compiler.
+7. devnoname120 for [vitacompanion](https://github.com/devnoname120/vitacompanion), which lets the PC run the tests on the console.
+8. 1whatleytay for [psp2spvc](https://github.com/1whatleytay/psp2spvc) and mironante for [gxputils](https://github.com/mironante/gxputils),
+   who took on the same problem in their own ways.
+
+Thank you!
