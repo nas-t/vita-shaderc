@@ -17,6 +17,26 @@ no part of the official SDK, also not `libshacccg.suprx`.
 
 SPIR-V is the only intermediate form.
 
+## Performance
+
+How fast are the shaders on the real console, compared with Sony's own compiler? 33 typical pixel shaders need 7 % less GPU time on
+average. The best one needs 35 % less, the worst one 10 % more.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/performance-dark.svg">
+  <img alt="Bar chart: GPU time of 33 pixel shaders compared with Sony's compiler, from 35 % less to 10 % more, 7 % less on average" src="docs/performance-light.svg">
+</picture>
+
+| Group | Shaders | GPU time, Sony = 100 % | Faster / same / slower |
+|---|---:|---:|---:|
+| 3D and effects, pixel (the chart) | 33 | 93 % | 21 / 6 / 6 |
+| 2D of OpenRCT2, pixel | 8 | 90 % | 6 / 2 / 0 |
+| Small tests, pixel | 6 | 88 % | 5 / 1 / 0 |
+| Vertex | 12 | 94 % | 7 / 5 / 0 |
+
+Sony's compiler ran with its highest optimization level, and the faster of its builds with and without `half` counts. All values, the
+method and its limits are in [performance](docs/performance.md).
+
 ## Build
 
 CMake 3.24, Ninja and a C++20 compiler are needed. CMake fetches glslang, SPIRV-Tools and
@@ -69,6 +89,7 @@ GLSL sources and for the fixed function pipeline. [AGENTS.md](AGENTS.md) describ
 - [supported SPIR-V](docs/spirv-support.md)
 - [USSE instructions](docs/usse-instructions.md)
 - [GXP format](docs/gxp-format.md)
+- [performance compared with Sony's compiler](docs/performance.md)
 - [open items](docs/open-items.md)
 
 ## Tests
