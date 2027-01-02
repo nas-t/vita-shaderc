@@ -709,7 +709,11 @@ struct Runner {
             if ((o.num + offset) > 3) { fail("internal register out of range"); return 0; }
             return m.internal[o.num + offset][sel];
         }
-        if (o.bank == Bank::Immediate) return is_float(o.fmt) ? as_bits(float(o.num)) : uint32_t(o.num);
+        if (o.bank == Bank::Immediate) {
+            // Measured for the short Mad: the number is not converted to a float. The compiler must not use one there.
+            if (is_float(o.fmt) && o.num) fail("an immediate number in an instruction with floats");
+            return uint32_t(o.num);
+        }
         if (o.bank == Bank::Constant) {
             if (o.num >= int(const_count)) { fail("unknown constant"); return 0; }
             if (o.fmt == Fmt::F16) return (sel < 2 ? const_lo : const_hi)[o.num] >> (16 * (sel & 1)) & 0xffff;
@@ -735,7 +739,7 @@ struct Runner {
         const uint32_t u = raw(m, o, c, offset);
         if (u == 0x7fc0dead || (o.fmt == Fmt::F16 && o.bank != Bank::Internal && (u == 0x7dad || u == 0x7fc0))) unset = true; // 0x7dad: a half without a value
         float f;
-        if (o.fmt == Fmt::F16 && o.bank != Bank::Internal && o.bank != Bank::Immediate) f = half_to_float(uint16_t(u));
+        if (o.fmt == Fmt::F16 && o.bank != Bank::Internal) f = half_to_float(uint16_t(u));
         else if (o.fmt == Fmt::F16 && o.bank == Bank::Internal && o.swz.c[c] >= 4) f = half_to_float(uint16_t(u));
         else f = as_float(u);
         if (o.fmt == Fmt::C10) fail("c10 is not modelled");
@@ -991,12 +995,27 @@ struct Runner {
             return;
         }
         case Op::Test:
-            m.pred[i.d.num] = compare(m, i, i.c);
             if (i.mask && (i.a >> 4) == 0) {
-                // Measured: the other words of the pair or internal register change, too.
-                for (int c = 0; c < (i.d2.bank == Bank::Internal ? 4 : 2); ++c) if (c != (i.c & 3)) setraw(m, i.d2, c, 0, 0x7fc0dead);
-                setf(m, i.d2, i.c & 3, float(tested));
+                // Measured: every lane of the pair gets its own result. Not measured: an internal register, where only the tested lane counts.
+                const bool inner = i.d2.bank == Bank::Internal;
+                const int lanes = inner || i.d2.fmt == Fmt::F16 ? 4 : 2;
+                const uint32_t none = 0x7fc0dead;
+                float f[4];
+                for (int c = 0; c < lanes; ++c) {
+                    std::memcpy(&f[c], &none, 4);
+                    if (c == (i.c & 3) || inner) continue;
+                    // A lane without a value is only a mistake if somebody uses it.
+                    const bool before = unset;
+                    compare(m, i, c);
+                    if (!unset || before) f[c] = float(tested);
+                    unset = before;
+                }
+                m.pred[i.d.num] = compare(m, i, i.c);
+                f[i.c & 3] = float(tested);
+                for (int c = 0; c < lanes; ++c) if (as_bits(f[c]) == none && inner) setraw(m, i.d2, c, 0, none); else setf(m, i.d2, c, f[c]);
+                return;
             }
+            m.pred[i.d.num] = compare(m, i, i.c);
             return;
         case Op::TestMask: {
             const int n = i.c == 1 ? 1 : 4;

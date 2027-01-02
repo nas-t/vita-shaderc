@@ -74,7 +74,7 @@ struct Instruction {
     bool secondary = false; // part of the secondary program
     bool apart = false;     // Branch: the pixels of a quad may take different ways
     bool no_switch = false; // no change of the thread behind the next instruction
-    Reg larger;             // Test: tests the larger one of both operands and also writes it here; the other word of the pair is lost
+    Reg larger;             // Test: tests the larger one of both operands and also writes it here; the other word of the pair gets the larger one of its words
     std::vector<Instruction> both;
 };
 

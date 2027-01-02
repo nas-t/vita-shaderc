@@ -148,6 +148,9 @@ uint64_t encode(const Instruction& i, int offset) {
         if (i.both.size() != 2 || !encode_dual(i.both[0], i.both[1], w, extra)) throw Error("internal error: a joint instruction does not fit");
         return w | skip;
     }
+    // Measured: the hardware does not convert such a number to a float.
+    if ((i.op == Opcode::Mad || i.op == Opcode::Mul || i.op == Opcode::Add || i.op == Opcode::Frc || i.op == Opcode::Min || i.op == Opcode::Max)
+        && (a.r.bank == Bank::Immediate || b.r.bank == Bank::Immediate || (i.op == Opcode::Mad && c.r.bank == Bank::Immediate))) throw Error("internal error: a whole number in an instruction with floats");
     if (i.wide) return encode_wide(i, skip) | (i.no_switch ? bit(43) : 0);
     switch (i.op) {
     case Opcode::Mad:

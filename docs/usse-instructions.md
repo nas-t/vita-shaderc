@@ -39,7 +39,15 @@ All others have 32 bits. Most float instructions work on pairs that start at an 
   without a conversion.
 - **Test:** two tests, on zero and on the sign. Bit 39 set: both must pass. Clear: one is enough. `<= 0` and `>= 0`
   need it clear, all others set. The value that is tested can be a - b, but also the larger one of a and b (10 in the
-  field at bit 14), and bit 20 writes it to a register, too: to the word of the pair that the first operand has there. The other word of this pair is lost.
+  field at bit 14), and bit 20 writes it to a register, too: to the word of the pair that the first operand has there.
+  The operation runs for every lane of the pair and all results are written: two with 32 bits, four with 16 bits. The
+  tested lane only decides about the predicate. A dot product goes to all of them. Measured with maximum, sum and dot
+  product to temporary registers, not with an internal register. The compiler treats the other word as lost.
+- **Frc** applies the signs to each operand on its own: with a = -1.5 and b = 1.5 the result is -2.5. So it is the fraction
+  only if both operands are the same, with their signs.
+- **Immediate numbers in the short Mad** are not converted to a float. With 32 bits the product with 5 or 63 is 0, also if the
+  other factor is 2^127. With 16 bits x takes the number as the bits of a half (5 is 5 * 2^-24), the other lanes read 0.
+  The encoder refuses them in all such instructions.
 - **Imad:** one step multiplies with 16 bits of the second factor. A full product takes two steps, the first
   one into an internal register.
 - **Pack:** only the selected halves of the destination change. The others keep their old value. From a float to an integer

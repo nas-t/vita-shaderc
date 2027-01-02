@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <random>
 #include <set>
 
@@ -51,7 +52,7 @@ struct Machine {
     void reals() { for (uint32_t& v : in) v = as_bits(float(int(random() % 4001) - 2000) / 256); }
     void words() { for (uint32_t& v : in) v = random() & 0x7fbfffffu; } // no numbers that a float would change
     // Runs the instructions behind o0..o3 = pa0..pa3 and returns the outputs.
-    std::vector<uint32_t> run(std::vector<Instruction> body) {
+    std::vector<uint32_t> run(std::vector<Instruction> body, const std::function<uint64_t(uint64_t)>& change = {}) {
         std::vector<Instruction> c;
         c.push_back(make(Opcode::PhaseLast, {}, {}));
         for (int k = 0; k < 4; ++k) c.push_back(make(Opcode::Mov, out(k), {{pa(k)}}));
@@ -59,6 +60,7 @@ struct Machine {
         c.push_back(make(Opcode::Emit, {}, {}));
         finish(c);
         program.primary = encode(c);
+        if (change) for (uint64_t& w : program.primary) w = change(w);
         vm::Inputs i;
         i.value = [&](const vm::Param& p, unsigned, unsigned k) { return as_float(in[size_t(p.resource) + k]); };
         const vm::Result r = vm::run(program, i);
@@ -213,6 +215,62 @@ TEST(usse, "dot products and conditions") {
     }
 }
 
+// The numbers come from the console.
+TEST(usse, "a test writes the whole pair") {
+    Machine m;
+    const auto is_test = [](uint64_t w) { return w >> 59 == 9 && (w >> 20 & 1); };
+    const auto set = [](uint64_t w, int lsb, int count, uint64_t v) { return (w & ~(((uint64_t(1) << count) - 1) << lsb)) | v << lsb; };
+    const auto run = [&](int tested, bool half, int operation, bool zero, bool write) {
+        for (int k = 0; k < 4; ++k) m.in[k] = 0xfd037e01u;
+        Instruction t = make(Opcode::Test, {Bank::Predicate, 0}, {{pa(4)}, {zero ? Reg{Bank::Constant, 0} : pa(4)}}), yes = make(Opcode::Mov, out(3), {{pa(8)}});
+        t.test = Test::Ne;
+        t.larger = temp(0);
+        yes.predicate = 1;
+        return m.run({make(Opcode::MovPair, temp(0), {{pa(0), Lanes::XY}}, 3), t, make(Opcode::MovPair, out(0), {{temp(0), Lanes::XY}}, 3), yes}, [&](uint64_t w) {
+            if (!is_test(w)) return w;
+            w = set(w, 36, 3, uint64_t(tested));
+            w = set(w, 14, 4, uint64_t(operation));
+            if (!zero) w = set(w, 46, 1, 0); // both operands with all their lanes
+            if (half) w = set(w, 47, 1, 0);
+            return write ? w : set(w, 20, 1, 0);
+        });
+    };
+    m.in[8] = as_bits(7.0f);
+    // With 32 bits: maximum and sum for two lanes, a dot product for both
+    m.in[4] = as_bits(1.5f);
+    m.in[5] = as_bits(3.5f);
+    m.in[6] = m.in[7] = 0;
+    for (int tested = 0; tested < 2; ++tested) {
+        auto r = run(tested, false, 10, true, true);
+        CHECK_EQUAL(as_float(r[0]), 1.5f);
+        CHECK_EQUAL(as_float(r[1]), 3.5f);
+        CHECK_EQUAL(as_float(r[3]), 7.0f);
+        r = run(tested, false, 2, false, true);
+        CHECK_EQUAL(as_float(r[0]), 3.0f);
+        CHECK_EQUAL(as_float(r[1]), 7.0f);
+        r = run(tested, false, 8, false, true);
+        CHECK_EQUAL(as_float(r[0]), 14.5f);
+        CHECK_EQUAL(as_float(r[1]), 14.5f);
+        r = run(tested, false, 10, true, false);
+        CHECK(r[0] == 0xfd037e01u && r[1] == 0xfd037e01u);
+    }
+    // Only the tested lane decides about the predicate.
+    m.in[5] = 0;
+    CHECK_EQUAL(as_float(run(0, false, 10, true, true)[3]), 7.0f);
+    CHECK_EQUAL(run(1, false, 10, true, true)[3], 0xfd037e01u);
+    // With 16 bits: 1, 2, 3 and 4
+    m.in[4] = 0x40003c00u;
+    m.in[5] = 0x44004200u;
+    for (int tested = 0; tested < 4; ++tested) {
+        auto r = run(tested, true, 10, true, true);
+        CHECK(r[0] == 0x40003c00u && r[1] == 0x44004200u);
+        r = run(tested, true, 2, false, true);
+        CHECK(r[0] == 0x44004000u && r[1] == 0x48004600u);
+        r = run(tested, true, 8, false, true);
+        CHECK(r[0] == 0x4f804f80u && r[1] == 0x4f804f80u);
+    }
+}
+
 TEST(usse, "dot products into one lane, and with 1 as the fourth word") {
     Machine m;
     for (int round = 0; round < 60; ++round) {
@@ -359,6 +417,8 @@ TEST(usse, "operands that do not fit are refused") {
     n.neg = true;
     CHECK(refused(make(Opcode::Mad, out(0), {n, {pa(4)}, {pa(4)}})));
     CHECK(refused(make(Opcode::Mad, out(0), {{{Bank::Secondary, 0}}, {pa(4)}, {pa(4)}})));
+    CHECK(refused(make(Opcode::Mad, out(0), {{pa(4)}, {{Bank::Immediate, 5}}, {pa(6)}})));
+    for (Opcode o : {Opcode::Mul, Opcode::Add, Opcode::Frc, Opcode::Min, Opcode::Max}) CHECK(refused(make(o, out(0), {{pa(4)}, {{Bank::Immediate, 5}}})));
 }
 
 // Random straight programs must give the same result in every allowed order.

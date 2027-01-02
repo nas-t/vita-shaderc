@@ -169,7 +169,7 @@ Effects effects(const Instruction& i) {
         read(i.s[0].r);
         if (i.op == Opcode::Test) {
             read(i.s[1].r);
-            // Measured: the other word of the pair changes, too.
+            // Measured: the other word of the pair gets its own result. It counts as lost, so its operands are not read.
             if (i.larger.valid()) for (int k = 0; k < 2; ++k) write({i.larger.bank, (i.larger.n & ~1) + k});
         }
         e.writes.push_back(unit(i.d));
